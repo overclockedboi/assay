@@ -93,6 +93,97 @@ def gradient_bg(w, h):
     return base
 
 
+def _drip_layer(size, x, y, length, width, base=(158, 5, 11, 240), bright=(214, 18, 24, 235)):
+    """One glossy blood drip hanging down from (x, y)."""
+    W, H = size
+    lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay)
+    body_w = max(2.0, width * 0.62)
+    # tapered run
+    d.rounded_rectangle((x - body_w / 2, y, x + body_w / 2, y + length), radius=body_w / 2, fill=base)
+    # thicker hanging bulb
+    r = width * 0.66
+    cy = y + length
+    d.ellipse((x - r, cy - r, x + r, cy + r), fill=base)
+    # darker edge shadow on the right
+    d.ellipse((x + r * 0.15, cy - r * 0.85, x + r * 0.95, cy + r * 0.85), fill=(96, 2, 6, 120))
+    # bright inner core
+    d.rounded_rectangle((x - body_w * 0.18, y + 2, x + body_w * 0.18, y + length - r * 0.2), radius=body_w * 0.2, fill=bright)
+    d.ellipse((x - r * 0.25, cy - r * 0.5, x + r * 0.35, cy + r * 0.1), fill=(240, 70, 70, 190))
+    # specular highlight
+    d.ellipse((x - r * 0.62, cy - r * 0.48, x - r * 0.12, cy - r * 0.02), fill=(255, 190, 190, 210))
+    # connect to the top edge
+    d.rounded_rectangle((x - body_w * 0.7, y - 4, x + body_w * 0.7, y + 6), radius=body_w * 0.5, fill=base)
+    return lay
+
+
+def _splat_layer(size, x, y, radius, seed=1):
+    """Small irregular blood splatter cluster around (x, y)."""
+    import math
+    import random
+
+    rng = random.Random(seed)
+    W, H = size
+    lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay)
+    d.ellipse((x - radius, y - radius * 0.72, x + radius, y + radius * 0.72), fill=(150, 4, 10, 235))
+    d.ellipse((x - radius * 0.42, y - radius * 0.42, x + radius * 0.05, y - radius * 0.05), fill=(236, 68, 68, 170))
+    for _ in range(14):
+        ang = rng.uniform(0, math.tau)
+        dist = rng.uniform(radius * 1.3, radius * 4.2)
+        r = rng.uniform(1.2, radius * 0.34)
+        px = x + math.cos(ang) * dist
+        py = y + math.sin(ang) * dist * 0.82
+        if 0 <= px < W and 0 <= py < H:
+            d.ellipse((px - r, py - r * 0.9, px + r, py + r * 0.9), fill=(146, 4, 10, 225))
+            if r > 2.4:
+                d.ellipse((px - r * 0.5, py - r * 0.6, px - r * 0.05, py - r * 0.15), fill=(240, 90, 90, 160))
+    return lay
+
+
+def add_blood(banner, title_x, title_y, title_font):
+    W, H = banner.size
+    # Drips under each title letter, starting at the real glyph bottom.
+    letters = "Assay"
+    specs = [
+        (0, 0.52, 78, 16),
+        (1, 0.48, 36, 11),
+        (2, 0.60, 54, 12),
+        (3, 0.50, 30, 10),
+        (4, 0.44, 104, 15),
+    ]
+    for idx, frac, length, width in specs:
+        ch = letters[idx]
+        prefix = letters[:idx]
+        cw = title_font.getlength(ch)
+        cx = title_x + title_font.getlength(prefix)
+        bbox = title_font.getbbox(ch)
+        bottom = title_y + bbox[3]
+        x = cx + cw * frac
+        lay = _drip_layer((W, H), x, bottom - 5, length, width)
+        banner = Image.alpha_composite(banner, lay)
+
+    # Blood leaking from under the tube caps and a small pool at the base.
+    for x, length, width in [(196, 56, 13), (342, 92, 15), (494, 44, 12)]:
+        lay = _drip_layer((W, H), x, 196, length, width)
+        banner = Image.alpha_composite(banner, lay)
+
+    # Pool under the tubes.
+    pool = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(pool)
+    pd.ellipse((132, 548, 566, 598), fill=(112, 2, 7, 235))
+    pd.ellipse((164, 554, 534, 588), fill=(168, 6, 12, 235))
+    pd.ellipse((210, 561, 430, 573), fill=(226, 52, 52, 150))
+    banner = Image.alpha_composite(banner, pool)
+
+    # Splatter near the tubes and title.
+    for x, y, r, seed in [(600, 300, 8, 4), (608, 500, 6, 7), (1260, 560, 7, 9), (520, 120, 5, 12), (1210, 250, 4, 15)]:
+        lay = _splat_layer((W, H), x, y, r, seed)
+        banner = Image.alpha_composite(banner, lay)
+
+    return banner
+
+
 def draw_pill(draw, x, y, text, fill, text_fill, fnt, pad_x=18, pad_y=10, outline=None):
     box = draw.textbbox((0, 0), text, font=fnt)
     tw, th = box[2] - box[0], box[3] - box[1]
@@ -178,6 +269,7 @@ def main():
         draw.text((px + 18 - box[0], py + 10 - box[1] + 2), label, font=pf, fill=tcol)
         px += w + 14
 
+    banner = add_blood(banner, x0 - 6, 128, title_font)
     banner.save(f"{ROOT}/banner.png", optimize=True)
     print(f"wrote {ROOT}/banner.png ({W}x{H}) and {ROOT}/icon.png ({icon.width}x{icon.height})")
 
