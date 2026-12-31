@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.png" alt="Assay — native DSPy 3.5-compatible prompt compiler and optimizer in Blood" width="100%">
+</p>
+
 # Assay
 
 [![CI](https://github.com/overclockedboi/assay/actions/workflows/ci.yml/badge.svg)](https://github.com/overclockedboi/assay/actions/workflows/ci.yml)

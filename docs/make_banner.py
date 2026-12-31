@@ -1,0 +1,185 @@
+"""Build the README banner (docs/banner.png) and icon (docs/icon.png) from the tube artwork.
+
+Usage:
+  python3 docs/make_banner.py <source.webp>
+"""
+import sys
+from collections import deque
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+ROOT = "docs"
+AVENIR = "/System/Library/Fonts/Avenir Next.ttc"
+
+
+def font(size, face=0):
+    return ImageFont.truetype(AVENIR, size, index=face)  # 0 Bold, 2 Demi Bold, 5 Medium, 7 Regular, 8 Heavy
+
+
+def cutout(src: Image.Image) -> Image.Image:
+    """Make the near-white background transparent by flood filling from the edges."""
+    im = src.convert("RGBA")
+    w, h = im.size
+    px = im.load()
+    seen = bytearray(w * h)
+    q = deque()
+
+    def is_bg(x, y):
+        r, g, b, a = px[x, y]
+        return a < 8 or (r > 238 and g > 238 and b > 238 and max(r, g, b) - min(r, g, b) < 16)
+
+    for x in range(w):
+        for y in (0, h - 1):
+            if is_bg(x, y) and not seen[y * w + x]:
+                seen[y * w + x] = 1
+                q.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            if is_bg(x, y) and not seen[y * w + x]:
+                seen[y * w + x] = 1
+                q.append((x, y))
+    while q:
+        x, y = q.popleft()
+        r, g, b, _ = px[x, y]
+        px[x, y] = (r, g, b, 0)
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if 0 <= nx < w and 0 <= ny < h and not seen[ny * w + nx] and is_bg(nx, ny):
+                seen[ny * w + nx] = 1
+                q.append((nx, ny))
+    # soften the cut edge slightly
+    return im
+
+
+def make_icon(src: Image.Image) -> Image.Image:
+    im = cutout(src)
+    bbox = im.getbbox()
+    im = im.crop(bbox)
+    return im
+
+
+def gradient_bg(w, h):
+    base = Image.new("RGBA", (w, h))
+    # vertical dark gradient with subtle color cast
+    top = (8, 8, 22)
+    bottom = (20, 13, 46)
+    px = base.load()
+    for y in range(h):
+        t = y / max(1, h - 1)
+        c = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3)) + (255,)
+        for x in range(w):
+            px[x, y] = c
+    # colored glow blobs behind the tubes and title
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((-180, -140, 560, 520), fill=(124, 58, 237, 90))     # purple
+    gd.ellipse((120, 260, 760, 860), fill=(6, 182, 212, 80))        # cyan
+    gd.ellipse((380, -220, 980, 320), fill=(245, 158, 11, 65))      # gold
+    gd.ellipse((900, 260, 1700, 900), fill=(37, 99, 235, 55))       # blue
+    glow = glow.filter(ImageFilter.GaussianBlur(120))
+    base = Image.alpha_composite(base, glow)
+
+    # faint dot grid
+    grid = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(grid)
+    for y in range(28, h, 28):
+        for x in range(28, w, 28):
+            draw.ellipse((x, y, x + 2, y + 2), fill=(255, 255, 255, 16))
+    base = Image.alpha_composite(base, grid)
+
+    # vignette frame
+    frame = ImageDraw.Draw(base)
+    frame.rounded_rectangle((0, 0, w - 1, h - 1), radius=0, outline=(255, 255, 255, 22), width=2)
+    return base
+
+
+def draw_pill(draw, x, y, text, fill, text_fill, fnt, pad_x=18, pad_y=10, outline=None):
+    box = draw.textbbox((0, 0), text, font=fnt)
+    tw, th = box[2] - box[0], box[3] - box[1]
+    w = tw + pad_x * 2
+    h = th + pad_y * 2 + 3
+    draw.rounded_rectangle((x, y, x + w, y + h), radius=h // 2, fill=fill, outline=outline, width=1)
+    draw.text((x + pad_x - box[0], y + pad_y - box[1] + 2), text, font=fnt, fill=text_fill)
+    return w, h
+
+
+def main():
+    src_path = sys.argv[1]
+    src = Image.open(src_path)
+    icon = make_icon(src)
+    icon.save(f"{ROOT}/icon.png")
+
+    W, H = 1600, 620
+    banner = gradient_bg(W, H)
+
+    # Tube artwork on the left with a soft drop shadow.
+    target_h = 540
+    scale = target_h / icon.height
+    tubes = icon.resize((int(icon.width * scale), target_h), Image.LANCZOS)
+    tx = 90
+    ty = (H - target_h) // 2 + 8
+
+    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    alpha = tubes.split()[3].point(lambda v: int(v * 0.55))
+    sh = Image.new("RGBA", tubes.size, (0, 0, 0, 0))
+    sh.putalpha(alpha)
+    shadow.paste(sh, (tx + 10, ty + 22))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(26))
+    banner = Image.alpha_composite(banner, shadow)
+    banner.alpha_composite(tubes, (tx, ty))
+
+    draw = ImageDraw.Draw(banner)
+
+    # Right-hand text block
+    x0 = 640
+    # eyebrow pill
+    pw, _ = draw_pill(
+        draw, x0, 92, "NATIVE  ·  DSPY 3.5-COMPATIBLE  ·  BLOOD",
+        fill=(38, 36, 74, 255), text_fill=(226, 232, 240, 255), fnt=font(19, 2),
+        outline=(129, 140, 248, 200),
+    )
+
+    # Title
+    title_font = font(168, 8)
+    draw.text((x0 - 6, 128), "Assay", font=title_font, fill=(255, 255, 255, 255))
+    # thin accent gradient rule under title
+    for i in range(520):
+        t = i / 519
+        r = int(192 + (37 - 192) * t)
+        g = int(132 + (99 - 132) * t)
+        b = int(252)
+        draw.line((x0, 348, x0 + i, 348), fill=(r, g, b, 255), width=4)
+
+    tag_font = font(38, 5)
+    draw.text((x0, 374), "Native prompt compiler and optimizer", font=tag_font, fill=(226, 232, 240, 255))
+    draw.text((x0, 424), "for DSPy 3.5 programs, written in Blood.", font=tag_font, fill=(226, 232, 240, 255))
+
+    # Feature pills
+    pills = ["XMLAdapter", "GEPA", "MIPROv2", "SIMBA", "BootstrapFewShot"]
+    px, py = x0, 506
+    pf = font(22, 2)
+    colors = [
+        ((76, 29, 149, 255), (237, 233, 254, 255), (167, 139, 250, 255)),
+        ((30, 58, 138, 255), (219, 234, 254, 255), (96, 165, 250, 255)),
+        ((21, 94, 117, 255), (207, 250, 254, 255), (34, 211, 238, 255)),
+        ((120, 53, 15, 255), (254, 243, 199, 255), (251, 191, 36, 255)),
+        ((127, 29, 29, 255), (255, 228, 230, 255), (251, 113, 133, 255)),
+    ]
+    for i, label in enumerate(pills):
+        fill, tcol, outline = colors[i % len(colors)]
+        w, h = draw_pill(draw, px, py, label, fill=(0, 0, 0, 0), text_fill=tcol, fnt=pf, outline=(0, 0, 0, 0))
+        # translucent pill body composited properly
+        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(overlay)
+        od.rounded_rectangle((px, py, px + w, py + h), radius=h // 2, fill=fill, outline=outline, width=1)
+        banner = Image.alpha_composite(banner, overlay)
+        draw = ImageDraw.Draw(banner)
+        box = draw.textbbox((0, 0), label, font=pf)
+        draw.text((px + 18 - box[0], py + 10 - box[1] + 2), label, font=pf, fill=tcol)
+        px += w + 14
+
+    banner.save(f"{ROOT}/banner.png", optimize=True)
+    print(f"wrote {ROOT}/banner.png ({W}x{H}) and {ROOT}/icon.png ({icon.width}x{icon.height})")
+
+
+if __name__ == "__main__":
+    main()
