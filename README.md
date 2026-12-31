@@ -8,8 +8,8 @@ Assay is an early-stage project. Its goal is a small native binary and Blood lib
 define declarative LLM programs, run parallel evaluations with caching, optimize prompts with
 GEPA, MIPROv2, SIMBA, and BootstrapFewShot, and exchange compiled prompt state with Python DSPy.
 
-> **Status: early development.** `assay.core`, `assay.metrics`, `assay.lm`, and `assay.opt`
-> exist today. There is no CLI, FFI library, Python wrapper, or benchmark yet. LM providers and the
+> **Status: early development.** `assay.core`, `assay.metrics`, `assay.lm`, `assay.opt`, and
+> `assay.cli` exist today. There is no FFI library or Python wrapper yet. LM providers and the
 > SQLite cache/run store are implemented and tested offline against an HTTP stub; evaluator and
 > optimizer tests use a deterministic scripted LM. CI makes no live provider calls.
 
@@ -219,6 +219,30 @@ Expected result: `blood check` is clean, `blood lint` exits 0 (only advice-level
 as `needless_clone` remain), and all 43 tests pass: 10 in `assay.core`, 8 in `assay.metrics`,
 12 in `assay.lm`, and 13 in `assay.opt`. No network, API keys, or external processes beyond the
 offline shell commands in the exec metric test are needed.
+
+## Speed
+
+Measured on 2026-12-31 on an arm64 Mac (Darwin 27.4.0), Blood 0.0.28, Python 3.13.3,
+DSPy 3.5.1. Both programs classify the same 500 tickets with the XML adapter, no response
+cache, and the same local OpenAI-compatible mock LLM server (fixed 20 ms latency, zero token
+cost, no network). Both score 100% exact match. Wall time is the median of 3 end-to-end runs
+and includes process startup. The Assay benchmark build enables loopback HTTP in its HTTP
+client so it can reach the mock server; the default CLI keeps HTTPS-only transport.
+
+![Throughput: Assay vs DSPy 3.5.1](docs/widgets/throughput.svg)
+
+![Cold start: Assay binary vs DSPy import](docs/widgets/cold-start.svg)
+
+| Concurrency | Assay | DSPy 3.5.1 | Assay speedup |
+|---|---|---|---|
+| 16 | 0.855 s (585 examples/s) | 1.273 s (393 examples/s) | 1.49x |
+| 64 | 0.245 s (2,042 examples/s) | 0.674 s (741 examples/s) | 2.75x |
+
+These numbers only measure overhead with a local mock server and no network latency. They do
+not measure real provider throughput or optimizer quality. Raw results and the benchmark
+scripts are in `benchmarks/` (`mock_llm.py`, `dspy_eval.py`, `run_bench.py`, `make_widgets.py`,
+`results/bench.json`). Rerun with `python3 benchmarks/run_bench.py --assay-bin <assay binary>
+--python <python with dspy 3.5.1>`.
 
 ## Repository layout
 

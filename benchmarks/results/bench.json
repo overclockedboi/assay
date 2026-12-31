@@ -1,0 +1,55 @@
+{
+  "date": "2026-12-31",
+  "hardware": "arm64 / Darwin 27.4.0",
+  "blood": "0.0.28",
+  "python": "Python 3.13.3",
+  "dspy": "3.5.1",
+  "mock_latency_ms": 20.0,
+  "examples": 500,
+  "runs": {
+    "c16": {
+      "assay": [
+        0.8654,
+        0.8536,
+        0.8552
+      ],
+      "dspy": [
+        1.2657,
+        1.2732,
+        1.3127
+      ]
+    },
+    "c64": {
+      "assay": [
+        0.2387,
+        0.249,
+        0.2449
+      ],
+      "dspy": [
+        0.6594,
+        0.6744,
+        0.732
+      ]
+    }
+  },
+  "assay_cold_start_ms": 3.9,
+  "dspy_import_ms": 30.6,
+  "summary": {
+    "c16": {
+      "concurrency": 16,
+      "assay_wall_s": 0.855,
+      "dspy_wall_s": 1.273,
+      "assay_examples_per_s": 584.7,
+      "dspy_examples_per_s": 392.7,
+      "speedup": 1.49
+    },
+    "c64": {
+      "concurrency": 64,
+      "assay_wall_s": 0.245,
+      "dspy_wall_s": 0.674,
+      "assay_examples_per_s": 2041.6,
+      "dspy_examples_per_s": 741.4,
+      "speedup": 2.75
+    }
+  }
+}
