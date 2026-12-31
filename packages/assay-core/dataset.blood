@@ -1,0 +1,192 @@
+/// Dataset loaders (JSONL and CSV) and deterministic train/val splitting.
+namespace assay.core
+
+/// Error raised when a dataset row is malformed.
+@derive(Eq, Show, std.Json)
+pub struct DatasetError {
+    pub message: str
+}
+
+/// Convert a JSON object into a string-keyed map.
+pub fn object_to_map(v: std.json.Value) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0..ks.len() {
+                if i < vs.len() {
+                    m.insert(ks[i].clone(), vs[i].clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    m
+}
+
+fn parse_example_line(line: str, row: u64) -> Example fails { DatasetError } {
+    let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => fail DatasetError { message: "JSONL row $row is not valid JSON" } }
+    if !v.is_object() {
+        fail DatasetError { message: "JSONL row $row must be a JSON object" }
+    }
+    let id = match v.get_view("id") {
+        .Some(idv) => match idv.as_str() {
+            .Some(s) => s.clone(),
+            .None => match idv.as_u64() {
+                .Some(n) => "$n",
+                .None => "row-${row + 1}",
+            },
+        },
+        .None => "row-${row + 1}",
+    }
+    let inputs = match v.get_view("inputs") {
+        .Some(iv) => {
+            if !iv.is_object() {
+                fail DatasetError { message: "JSONL row $row: 'inputs' must be an object" }
+            }
+            object_to_map(iv.to_owned())
+        },
+        .None => fail DatasetError { message: "JSONL row $row: missing 'inputs' object" },
+    }
+    let expected = match v.get_view("expected") {
+        .Some(ev) => if ev.is_object() { object_to_map(ev.to_owned()) } else { Map.new<str, std.json.Value>() },
+        .None => Map.new<str, std.json.Value>(),
+    }
+    let metadata = Map.new<str, str>()
+    match v.get_view("metadata") {
+        .Some(mv) => match mv.to_owned() {
+            .Object { keys, values } => {
+                let ks = std.buf.view_of(keys)
+                let vs = std.buf.view_of(values)
+                for i in 0..ks.len() {
+                    if i < vs.len() {
+                        metadata.insert(ks[i].clone(), value_to_text(vs[i].clone()))
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    Example { id: id, inputs: inputs, expected: expected, metadata: metadata }
+}
+
+/// Parse a JSONL dataset. Each non-empty line needs `inputs`; `expected` is optional.
+pub fn load_jsonl(text: str) -> Vec<Example> fails { DatasetError } {
+    let out = Vec.new<Example>()
+    let row: u64 = 0
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        out.push(parse_example_line(t, row)?)
+        row += 1
+    }
+    out
+}
+
+fn csv_cell(data: [u8], sp: csv.FieldSpan) -> str fails { DatasetError } {
+    let bytes = csv.FieldSpan.slice(sp, data)
+    let s = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail DatasetError { message: "CSV row has invalid UTF-8" } }
+    s
+}
+
+/// Parse CSV text into a header plus rows of strings.
+fn parse_csv_rows(text: str) -> (Vec<str>, Vec<Vec<str>>) fails { DatasetError } {
+    let data = std.bytes.of_str(text)
+    let opts = csv.Options {}
+    let cursor = csv.Cursor.new(0, 1)
+    let spans = Vec.new<csv.FieldSpan>()
+    let header = Vec.new<str>()
+    let rows = Vec.new<Vec<str>>()
+    let first = true
+    loop {
+        let row = try { csv.Cursor.next_row(mut cursor, data, opts, mut spans)? } catch { _ => fail DatasetError { message: "CSV parse error" } }
+        match row {
+            .None => break,
+            .Some(r) => {
+                let cells = Vec.new<str>()
+                for sp in spans.clone() {
+                    if sp.quoting == csv.Quoting.Plain || sp.quoting == csv.Quoting.Quoted || sp.quoting == csv.Quoting.Escaped {
+                        cells.push(csv_cell(data, sp)?)
+                    }
+                }
+                let _ = r
+                if first {
+                    for c in cells { header.push(c.clone()) }
+                    first = false
+                } else {
+                    let empty = cells.is_empty()
+                    if !empty {
+                        rows.push(cells)
+                    }
+                }
+            },
+        }
+    }
+    (header, rows)
+}
+
+/// Parse CSV text with a header row. Columns named in `input_cols` fill inputs;
+/// columns named in `expected_cols` fill expected outputs.
+pub fn load_csv(text: str, input_cols: Vec<str>, expected_cols: Vec<str>) -> Vec<Example> fails { DatasetError } {
+    let (header, rows) = parse_csv_rows(text)?
+    let idx = Map.new<str, u64>()
+    for i in 0..header.len() {
+        idx.insert(header[i].clone(), i)
+    }
+    for c in input_cols.clone() {
+        if !idx.contains(c.clone()) {
+            fail DatasetError { message: "CSV is missing input column '$c'" }
+        }
+    }
+    for c in expected_cols.clone() {
+        if !idx.contains(c.clone()) {
+            fail DatasetError { message: "CSV is missing expected column '$c'" }
+        }
+    }
+    let out = Vec.new<Example>()
+    let row_no: u64 = 0
+    for cells in rows {
+        let inputs = Map.new<str, std.json.Value>()
+        for c in input_cols.clone() {
+            let col = idx.get(c.clone()) ?? 0
+            let text_val = if col < cells.len() { cells[col].clone() } else { "" }
+            inputs.insert(c.clone(), std.json.Value.Str { value: text_val })
+        }
+        let expected = Map.new<str, std.json.Value>()
+        for c in expected_cols.clone() {
+            let col = idx.get(c.clone()) ?? 0
+            let text_val = if col < cells.len() { cells[col].clone() } else { "" }
+            expected.insert(c.clone(), std.json.Value.Str { value: text_val })
+        }
+        out.push(Example {
+            id: "csv-$row_no".clone(),
+            inputs: inputs,
+            expected: expected,
+            metadata: Map.new<str, str>(),
+        })
+        row_no += 1
+    }
+    out
+}
+
+/// Deterministic train/val split using a seeded low-overhead LCG threshold.
+pub fn split_train_val(examples: Vec<Example>, val_ratio: f64, seed: u64) -> (Vec<Example>, Vec<Example>) {
+    let ratio = std.num.clamp(val_ratio, 0.0, 1.0)
+    let threshold = (ratio * 1000.0).to_u64()
+    let state: u64 = seed % 4294967296
+    let train = Vec.new<Example>()
+    let val = Vec.new<Example>()
+    for ex in examples {
+        state = (state * 1664525 + 1013904223) % 4294967296
+        if state % 1000 < threshold {
+            val.push(ex.clone())
+        } else {
+            train.push(ex.clone())
+        }
+    }
+    (train, val)
+}

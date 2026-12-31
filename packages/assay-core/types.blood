@@ -1,0 +1,327 @@
+/// Core data model for Assay: signatures, examples, messages, LM effects, and traces.
+namespace assay.core
+
+/// The wire format used to turn a signature into chat messages.
+@derive(Copy, Eq, std.Json)
+pub enum AdapterKind { Xml, Chat, Json }
+
+/// The type of a signature field. `Enum` carries the allowed values.
+@derive(std.Json)
+pub enum FieldType {
+    String,
+    Int,
+    Float,
+    Bool,
+    Enum { values: Vec<str> },
+    List,
+    Json,
+}
+
+/// One named input or output of a signature.
+@derive(std.Json)
+pub struct FieldSpec {
+    pub name: str,
+    pub field_type: FieldType,
+    pub desc: str = ""
+    pub required: bool = true
+    pub default_value: Option<std.json.Value> = Option.None
+}
+
+/// A declarative task: instruction, inputs, and outputs.
+@derive(std.Json)
+pub struct Signature {
+    pub name: str,
+    pub instruction: str
+    pub inputs: Vec<FieldSpec>
+    pub outputs: Vec<FieldSpec>
+}
+
+/// One dataset row: inputs, optional expected outputs, and metadata.
+@derive(std.Json)
+pub struct Example {
+    pub id: str
+    pub inputs: Map<str, std.json.Value>
+    pub expected: Map<str, std.json.Value>
+    pub metadata: Map<str, str>
+}
+
+/// One few-shot demonstration: inputs plus the output to show the model.
+@derive(std.Json)
+pub struct Demo {
+    pub inputs: Map<str, std.json.Value>
+    pub outputs: Map<str, std.json.Value>
+    pub rationale: Option<str> = Option.None
+    pub score: f64 = 0.0
+}
+
+/// One chat message sent to a language model.
+@derive(std.Json)
+pub struct Message {
+    pub role: str
+    pub content: str
+}
+
+/// Token and cost accounting for one LM call.
+@derive(Copy, std.Json)
+pub struct Usage {
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub cached_tokens: u64
+    pub latency_ms: f64
+    pub cost_usd: f64
+}
+
+/// A provider-neutral completion request.
+@derive(std.Json)
+pub struct LmRequest {
+    pub provider: str
+    pub model: str
+    pub messages: Vec<Message>
+    pub temperature: f64
+    pub max_tokens: u64
+    pub seed: Option<u64>
+}
+
+/// A provider-neutral completion response.
+@derive(std.Json)
+pub struct LmResponse {
+    pub text: str
+    pub usage: Usage
+}
+
+/// Errors raised by an LM provider, cache, or budget guard.
+@derive(std.Json)
+pub enum LmError {
+    Http { status: u64, message: str },
+    Network { message: str },
+    RateLimited { retry_after_ms: Option<u64> },
+    Parse { message: str },
+    Auth { message: str },
+    Unsupported { message: str },
+    Budget { message: str },
+}
+
+/// The effect every LM backend implements. Tests provide deterministic layers.
+pub service LmClient {
+    fn complete(req: LmRequest) -> LmResponse fails { LmError }
+}
+
+/// A structured adapter parse failure, used as feedback by reflective optimizers.
+@derive(Eq, Show, std.Json)
+pub struct ParseError {
+    pub message: str
+}
+
+/// One module invocation recorded in a trace.
+@derive(std.Json)
+pub struct StepTrace {
+    pub module_id: str
+    pub signature: str
+    pub instruction: str
+    pub rendered_messages: Vec<Message>
+    pub raw_response: str
+    pub parsed_fields: Map<str, std.json.Value>
+    pub parse_ok: bool
+    pub parse_error: str
+    pub tool_calls: Vec<str>
+    pub usage: Usage
+}
+
+/// Result of running one module: parsed outputs plus full trace data.
+@derive(std.Json)
+pub struct Prediction {
+    pub outputs: Map<str, std.json.Value>
+    pub raw: str
+    pub parse_ok: bool
+    pub parse_error: str
+    pub usage: Usage
+    pub trace: StepTrace
+}
+
+/// A single compiled module state: instruction plus demonstrations.
+@derive(std.Json)
+pub struct ModuleState {
+    pub module_id: str
+    pub instruction: str
+    pub demos: Vec<Demo>
+    pub signature: Option<Signature> = Option.None
+}
+
+/// Errors raised by a tool runner.
+@derive(std.Json)
+pub enum ToolError {
+    Failed { message: str },
+    UnknownTool { name: str },
+}
+
+/// The effect that executes ReAct tools. Tests provide a deterministic layer.
+pub service ToolRunner default ToolRunner.Disabled {
+    fn run(tool: ToolSpec, arguments: str) -> str fails { ToolError }
+}
+
+/// Default tool layer: refuses every tool call.
+pub layer ToolRunner.Disabled: ToolRunner {
+    fn run(tool: ToolSpec, arguments: str) -> str fails { ToolError } {
+        fail ToolError.UnknownTool { name: tool.name.clone() }
+    }
+}
+
+/// A complete compiled program produced by an optimizer.
+@derive(std.Json)
+pub struct CompiledProgram {
+    pub name: str
+    pub adapter: str
+    pub modules: Vec<ModuleState>
+    pub optimizer: str
+    pub baseline_score: f64
+    pub best_score: f64
+    pub history: Vec<f64>
+}
+
+/// A named value binding for a pipeline module input.
+@derive(std.Json)
+pub struct Binding {
+    pub input: str
+    pub source: str
+}
+
+/// A declarative tool available to a ReAct module.
+@derive(std.Json)
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub kind: str
+    pub command: str
+}
+
+/// One module in a declarative program.
+@derive(std.Json)
+pub struct ModuleSpec {
+    pub id: str
+    pub kind: str
+    pub instruction: str
+    pub inputs: Vec<FieldSpec>
+    pub outputs: Vec<FieldSpec>
+    pub bindings: Vec<Binding>
+    pub tools: Vec<ToolSpec>
+    pub max_steps: u64
+}
+
+/// LM configuration from `assay.toml`.
+@derive(std.Json)
+pub struct LmConfig {
+    pub provider: str
+    pub model: str
+    pub base_url: str
+    pub temperature: f64
+    pub max_concurrency: u64
+    pub rpm_limit: u64
+    pub tpm_limit: u64
+    pub cache_db: str
+    pub api_key_env: str
+}
+
+/// A parsed `assay.toml` program specification.
+@derive(std.Json)
+pub struct ProgramSpec {
+    pub name: str
+    pub adapter: AdapterKind
+    pub lm: LmConfig
+    pub reflection_lm: Option<LmConfig>
+    pub modules: Vec<ModuleSpec>
+}
+
+/// The result of running a pipeline: outputs, per-step traces, and total usage.
+@derive(std.Json)
+pub struct RunResult {
+    pub outputs: Map<str, std.json.Value>
+    pub steps: Vec<Prediction>
+    pub usage: Usage
+}
+
+/// The score and rich feedback returned by a metric.
+@derive(std.Json)
+pub struct MetricResult {
+    pub score: f64
+    pub passed: bool
+    pub feedback: Option<str>
+}
+
+/// Small helpers for common values.
+pub fn empty_values() -> Map<str, std.json.Value> {
+    Map.new<str, std.json.Value>()
+}
+
+pub fn clone_values(src: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let out = Map.new<str, std.json.Value>()
+    for k in src.keys_view() {
+        let v = src.get_view(k) ?? continue
+        out.insert(k.clone(), v.to_owned())
+    }
+    out
+}
+
+pub fn adapter_name(k: AdapterKind) -> str {
+    match k {
+        .Xml => "xml",
+        .Chat => "chat",
+        .Json => "json",
+    }
+}
+
+pub fn adapter_from_name(name: str) -> AdapterKind {
+    if std.text.eq_ignore_ascii_case(name, "chat") {
+        .Chat
+    } else if std.text.eq_ignore_ascii_case(name, "json") {
+        .Json
+    } else {
+        .Xml
+    }
+}
+
+pub fn zero_usage() -> Usage {
+    Usage { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 }
+}
+
+pub fn add_usage(a: Usage, b: Usage) -> Usage {
+    Usage {
+        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+        completion_tokens: a.completion_tokens + b.completion_tokens,
+        cached_tokens: a.cached_tokens + b.cached_tokens,
+        latency_ms: a.latency_ms + b.latency_ms,
+        cost_usd: a.cost_usd + b.cost_usd,
+    }
+}
+
+pub fn error_text(e: LmError) -> str {
+    match e {
+        .Http { status, message } => "http $status: $message",
+        .Network { message } => "network: $message",
+        .RateLimited { .. } => "rate limited",
+        .Parse { message } => "parse: $message",
+        .Auth { message } => "auth: $message",
+        .Unsupported { message } => "unsupported: $message",
+        .Budget { message } => "budget: $message",
+    }
+}
+
+pub fn value_to_text(v: std.json.Value) -> str {
+    match v {
+        .Null => ""
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { .. } => match v.as_i64() {
+            .Some(n) => "$n",
+            .None => match v.as_f64() {
+                .Some(f) => "$f",
+                .None => "",
+            },
+        },
+        .Str { value } => value.clone(),
+        .List { .. } => v.encode(),
+        .Object { .. } => v.encode(),
+    }
+}
+
+pub fn text_to_value(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}

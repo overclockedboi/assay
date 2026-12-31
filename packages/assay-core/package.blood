@@ -1,0 +1,9 @@
+Package {
+    name: "assay.core"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "csv", source: .Blood }
+    ]
+}

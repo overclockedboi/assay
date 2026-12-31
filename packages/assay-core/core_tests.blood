@@ -1,0 +1,288 @@
+namespace assay.core
+
+fn f_str(name: str) -> FieldSpec {
+    FieldSpec { name: name.clone(), field_type: .String, desc: "", required: true, default_value: Option.None }
+}
+
+fn classify_sig() -> Signature {
+    let outs = Vec.new<FieldSpec>()
+    outs.push(FieldSpec {
+        name: "department",
+        field_type: .Enum { values: ["billing", "technical", "account", "other"] },
+        desc: "Target team",
+        required: true,
+        default_value: Option.None,
+    })
+    outs.push(FieldSpec {
+        name: "urgency",
+        field_type: .Enum { values: ["low", "medium", "high"] },
+        desc: "Priority level",
+        required: true,
+        default_value: Option.None,
+    })
+    Signature {
+        name: "classify",
+        instruction: "Classify the customer ticket.",
+        inputs: [f_str("ticket")],
+        outputs: outs,
+    }
+}
+
+fn ticket_inputs(text: str) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("ticket", std.json.Value.Str { value: text.clone() })
+    m
+}
+
+fn map_str(m: Map<str, std.json.Value>, key: str) -> str {
+    match m.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+fn obj_get(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn arr_get(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+layer LmClient.Mock: LmClient {
+    fn complete(req: LmRequest) -> LmResponse fails { LmError } {
+        let sys = ""
+        let all = ""
+        for m in req.messages.clone() {
+            all = "$all\n${m.content}"
+            if m.role == "system" {
+                sys = m.content.clone()
+            }
+        }
+        let text = if sys.contains("department") && sys.contains("urgency") {
+            "<reasoning>Route to billing; the customer cannot pay.</reasoning>\n<department>billing</department>\n<urgency>high</urgency>"
+        } else if sys.contains("answer") {
+            if all.contains("billing") {
+                "<reasoning>The department is given above.</reasoning>\n<answer>billing</answer>"
+            } else {
+                "<reasoning>The department is given above.</reasoning>\n<answer>unknown</answer>"
+            }
+        } else {
+            "{}"
+        }
+        LmResponse {
+            text: text,
+            usage: Usage { prompt_tokens: 12, completion_tokens: 6, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+}
+
+test "xml adapter formats and parses" {
+    let sig = classify_sig()
+    let msgs = format_messages(sig.clone(), sig.instruction.clone(), Vec.new<Demo>(), ticket_inputs("I cannot pay my bill"), .Xml)?
+    assert msgs.len() == 2
+    assert msgs[0].role == "system"
+    assert msgs[0].content.contains("department")
+    assert msgs[1].content.contains("<ticket>I cannot pay my bill</ticket>")
+    assert msgs[1].content.contains("<department>...</department>")
+
+    let parsed = parse_response(sig.clone(), "<urgency>high</urgency>\n<department>Billing</department>", .Xml)?
+    assert map_str(parsed.clone(), "department") == "billing"
+    assert map_str(parsed.clone(), "urgency") == "high"
+
+    let fenced = parse_response(sig.clone(), "```xml\n<department>billing</department>\n<urgency>low</urgency>\n```", .Xml)?
+    assert map_str(fenced, "urgency") == "low"
+
+    let bad: u64 = try { parse_response(sig.clone(), "<department>billing</department>", .Xml)?; 0 } catch {
+        ParseError { message } => if message.contains("urgency") { 1 } else { 2 },
+    }
+    assert bad == 1
+}
+
+test "chat adapter formats and parses" {
+    let sig = classify_sig()
+    let msgs = format_messages(sig.clone(), sig.instruction.clone(), Vec.new<Demo>(), ticket_inputs("broken login"), .Chat)?
+    assert msgs[1].content.contains("[[ ## ticket ## ]]")
+    let text = "[[ ## department ## ]]\ntechnical\n\n[[ ## urgency ## ]]\nmedium\n\n[[ ## completed ## ]]"
+    let parsed = parse_response(sig.clone(), text, .Chat)?
+    assert map_str(parsed.clone(), "department") == "technical"
+    assert map_str(parsed.clone(), "urgency") == "medium"
+    let fallback = parse_response(sig.clone(), "{\"department\":\"account\",\"urgency\":\"low\"}", .Chat)?
+    assert map_str(fallback, "department") == "account"
+}
+
+test "json adapter formats and parses" {
+    let sig = classify_sig()
+    let msgs = format_messages(sig.clone(), sig.instruction.clone(), Vec.new<Demo>(), ticket_inputs("hello"), .Json)?
+    assert msgs[1].content.contains("\"ticket\"")
+    let parsed = parse_response(sig.clone(), "```json\n{\"department\":\"billing\",\"urgency\":\"high\"}\n```", .Json)?
+    assert map_str(parsed.clone(), "department") == "billing"
+    let bad: u64 = try { parse_response(sig.clone(), "{\"department\":\"refunds\",\"urgency\":\"high\"}", .Json)?; 0 } catch {
+        ParseError { message } => if message.contains("must be") { 1 } else { 2 },
+    }
+    assert bad == 1
+}
+
+test "chain of thought injects reasoning output" {
+    let sig = with_cot(classify_sig())
+    assert sig.outputs.len() == 3
+    assert sig.outputs[0].name == "reasoning"
+    assert sig.outputs[1].name == "department"
+    assert with_cot(sig.clone()).outputs.len() == 3
+}
+
+test "parses assay.toml spec" {
+    let text = "[program]\nname = \"support_router\"\nadapter = \"xml\"\n\n[lm]\nprovider = \"openai\"\nmodel = \"gpt-4o-mini\"\ntemperature = 0.0\nmax_concurrency = 64\nrpm_limit = 500\n\n[[modules]]\nid = \"classify\"\nkind = \"chain_of_thought\"\ninstruction = \"Classify the ticket.\"\ninputs = [\n  { name = \"ticket\", type = \"string\", desc = \"Raw message\" }\n]\noutputs = [\n  { name = \"department\", type = \"enum(billing,technical,account,other)\", desc = \"Target team\" },\n  { name = \"urgency\", type = \"enum(low,medium,high)\", desc = \"Priority\" }\n]\n\n[[modules]]\nid = \"answer\"\nkind = \"predict\"\ninstruction = \"Write a reply.\"\ninputs = [\n  { name = \"ticket\", type = \"string\" },\n  { name = \"dept\", type = \"string\" }\n]\nbindings = [ { input = \"dept\", source = \"classify.department\" } ]\ntools = [ { name = \"lookup\", description = \"Look up an order\", kind = \"command\", command = \"echo\" } ]\noutputs = [\n  { name = \"answer\", type = \"string\" }\n]\n\n[reflection_lm]\nmodel = \"gpt-4o\"\n"
+    let spec = parse_program_toml(text)?
+    assert spec.name == "support_router"
+    assert spec.adapter is .Xml
+    assert spec.lm.model == "gpt-4o-mini"
+    assert spec.lm.max_concurrency == 64
+    assert spec.lm.rpm_limit == 500
+    assert spec.modules.len() == 2
+    assert spec.modules[0].kind == "chain_of_thought"
+    assert spec.modules[0].outputs.len() == 2
+    assert spec.modules[0].outputs[0].field_type is .Enum { .. }
+    assert spec.modules[1].bindings.len() == 1
+    assert spec.modules[1].bindings[0].source == "classify.department"
+    assert spec.modules[1].tools.len() == 1
+    assert spec.modules[1].tools[0].name == "lookup"
+    assert spec.modules[1].tools[0].command == "echo"
+    match spec.reflection_lm {
+        .Some(r) => assert r.model == "gpt-4o",
+        .None => assert false,
+    }
+    assert validate_bindings(spec.clone())
+    let bad: u64 = try { parse_program_toml("[program]\nname = \"x\"\n")?; 0 } catch { SpecError { message } => if message.contains("module") { 1 } else { 2 } }
+    assert bad == 1
+}
+
+test "loads jsonl and splits deterministically" {
+    let text = "{\"id\":\"1\",\"inputs\":{\"ticket\":\"no invoice\"},\"expected\":{\"department\":\"billing\"}}\n{\"id\":\"2\",\"inputs\":{\"ticket\":\"app crashes\"},\"expected\":{\"department\":\"technical\"}}\n{\"id\":\"3\",\"inputs\":{\"ticket\":\"reset password\"},\"expected\":{\"department\":\"account\"}}\n{\"id\":\"4\",\"inputs\":{\"ticket\":\"hi\"},\"expected\":{\"department\":\"other\"}}\n"
+    let rows = load_jsonl(text)?
+    assert rows.len() == 4
+    assert rows[0].id == "1"
+    assert map_str(rows[0].inputs.clone(), "ticket") == "no invoice"
+    assert map_str(rows[0].expected.clone(), "department") == "billing"
+    let (train, val) = split_train_val(rows.clone(), 0.5, 42)
+    assert train.len() + val.len() == 4
+    let (train2, val2) = split_train_val(rows, 0.5, 42)
+    assert train.len() == train2.len() && val.len() == val2.len()
+}
+
+test "loads csv with header" {
+    let text = "ticket,department\nno invoice,billing\napp crashes,technical\n"
+    let rows = load_csv(text, ["ticket"], ["department"])?
+    assert rows.len() == 2
+    assert map_str(rows[0].inputs.clone(), "ticket") == "no invoice"
+    assert map_str(rows[1].expected.clone(), "department") == "technical"
+}
+
+test "compiled program json and dspy export" {
+    let spec = parse_program_toml("[program]\nname = \"p\"\nadapter = \"xml\"\n[[modules]]\nid = \"classify\"\nkind = \"predict\"\ninstruction = \"Classify.\"\ninputs = [ { name = \"ticket\", type = \"string\" } ]\noutputs = [ { name = \"department\", type = \"string\" } ]\n")?
+    let base = baseline_program(spec.clone())
+    let demo = Demo {
+        inputs: ticket_inputs("no invoice"),
+        outputs: {
+            let m = Map.new<str, std.json.Value>()
+            m.insert("department", std.json.Value.Str { value: "billing" })
+            m
+        },
+        rationale: Option.None,
+        score: 1.0,
+    }
+    let st = ModuleState {
+        module_id: "classify",
+        instruction: "Classify into a department.",
+        demos: [demo.clone()],
+        signature: .Some(module_signature(spec.modules[0].clone())),
+    }
+    let compiled = replace_module_state(base.clone(), st)
+    let json = compiled_to_json(compiled.clone())
+    let back = compiled_from_json(json)?
+    assert back.modules[0].demos.len() == 1
+    assert back.modules[0].instruction == "Classify into a department."
+    let dspy = export_dspy_state(compiled.clone(), "3.5.1")
+    let v = std.json.Value.parse(dspy)?
+    let pred = obj_get(v.clone(), "classify")
+    assert pred.is_object()
+    assert obj_get(obj_get(pred.clone(), "signature"), "instructions").as_str() == .Some("Classify into a department.")
+    let demos = obj_get(pred.clone(), "demos")
+    assert demos.len() == 1
+    assert obj_get(arr_get(demos, 0), "department").as_str() == .Some("billing")
+    let dspy_ver = obj_get(obj_get(obj_get(v.clone(), "metadata"), "dependency_versions"), "dspy")
+    assert dspy_ver.as_str() == .Some("3.5.1")
+    let states = import_dspy_state(dspy)?
+    assert states.len() == 1
+    assert states[0].module_id == "classify"
+    assert states[0].demos.len() == 1
+    let merged = merge_dspy_states(base, states)
+    assert merged.modules[0].instruction == "Classify into a department."
+}
+
+test "pipeline run with mock lm and CoT" {
+    let text = "[program]\nname = \"support_router\"\nadapter = \"xml\"\n\n[lm]\nmodel = \"test-model\"\n\n[[modules]]\nid = \"classify\"\nkind = \"chain_of_thought\"\ninstruction = \"Classify the ticket.\"\ninputs = [ { name = \"ticket\", type = \"string\" } ]\noutputs = [ { name = \"department\", type = \"enum(billing,technical,other)\" }, { name = \"urgency\", type = \"enum(low,high)\" } ]\n\n[[modules]]\nid = \"answer\"\nkind = \"predict\"\ninstruction = \"Write an answer.\"\ninputs = [ { name = \"ticket\", type = \"string\" }, { name = \"dept\", type = \"string\" } ]\nbindings = [ { input = \"dept\", source = \"classify.department\" } ]\noutputs = [ { name = \"answer\", type = \"string\" } ]\n"
+    let spec = parse_program_toml(text)?
+    let compiled = baseline_program(spec.clone())
+    provide { LmClient.Mock, ToolRunner.Disabled } {
+        let result = run_program(spec, compiled, ticket_inputs("I cannot pay"))?
+        assert result.steps.len() == 2
+        assert map_str(result.outputs.clone(), "answer") == "billing"
+        assert map_str(result.steps[0].outputs.clone(), "reasoning") == "Route to billing; the customer cannot pay."
+        assert map_str(result.steps[0].outputs.clone(), "department") == "billing"
+        assert result.steps[1].parse_ok
+        assert result.usage.prompt_tokens == 24
+    }
+}
+
+layer LmClient.ReactMock: LmClient {
+    fn complete(req: LmRequest) -> LmResponse fails { LmError } {
+        let all = ""
+        for m in req.messages.clone() {
+            all = "$all\n${m.content}"
+        }
+        let text = if all.contains("Observation: ORDER-42: shipped") {
+            "<answer>shipped</answer>"
+        } else {
+            "<tool_call>{\"name\": \"lookup\", \"arguments\": \"order 42\"}</tool_call>"
+        }
+        LmResponse {
+            text: text,
+            usage: Usage { prompt_tokens: 20, completion_tokens: 8, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+}
+
+layer ToolRunner.Echo: ToolRunner {
+    fn run(tool: ToolSpec, arguments: str) -> str fails { ToolError } {
+        if tool.name == "lookup" {
+            "ORDER-42: shipped"
+        } else {
+            fail ToolError.Failed { message: "unknown tool" }
+        }
+    }
+}
+
+test "react loop calls a tool and parses the final answer" {
+    let text = "[program]\nname = \"support\"\nadapter = \"xml\"\n\n[[modules]]\nid = \"agent\"\nkind = \"react\"\ninstruction = \"Find the order status.\"\ninputs = [ { name = \"ticket\", type = \"string\" } ]\noutputs = [ { name = \"answer\", type = \"string\" } ]\ntools = [ { name = \"lookup\", description = \"Look up an order\", kind = \"command\", command = \"echo\" } ]\nmax_steps = 4\n"
+    let spec = parse_program_toml(text)?
+    let compiled = baseline_program(spec.clone())
+    provide { LmClient.ReactMock, ToolRunner.Echo } {
+        let result = run_program(spec, compiled, ticket_inputs("where is order 42"))?
+        assert result.steps.len() == 1
+        assert map_str(result.outputs.clone(), "answer") == "shipped"
+        assert result.steps[0].parse_ok
+        assert result.steps[0].trace.tool_calls.len() == 1
+        assert result.steps[0].trace.tool_calls[0] == "tool:lookup"
+        assert result.usage.prompt_tokens == 40
+    }
+}

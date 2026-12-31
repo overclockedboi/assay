@@ -1,0 +1,36 @@
+# Local agent and tool state
+.assay/
+
+# Build output and local caches
+build/
+dist/
+target/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+
+# SQLite cache and run databases
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Python tooling (planned bridge and benchmarks)
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Editors and OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local environment files
+.env
+.env.*

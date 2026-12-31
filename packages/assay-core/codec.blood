@@ -1,0 +1,178 @@
+/// Compiled-program persistence and DSPy 3.5 state JSON interop.
+namespace assay.core
+
+/// Serialize a compiled program to pretty JSON.
+pub fn compiled_to_json(program: CompiledProgram) -> str {
+    std.json.encode_pretty(program)
+}
+
+/// Parse a compiled program from JSON.
+pub fn compiled_from_json(text: str) -> CompiledProgram fails { std.json.Bad } {
+    let program = std.json.decode<CompiledProgram>(text)?
+    program
+}
+
+fn empty_list() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+fn string_value(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn dspy_demo(d: Demo) -> std.json.Value {
+    let o = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    for k in d.inputs.keys_view() {
+        match d.inputs.get_view(k) {
+            .Some(v) => o.push(k.clone(), v.to_owned()),
+            .None => {},
+        }
+    }
+    for k in d.outputs.keys_view() {
+        match d.outputs.get_view(k) {
+            .Some(v) => o.push(k.clone(), v.to_owned()),
+            .None => {},
+        }
+    }
+    match d.rationale {
+        .Some(r) => if !d.outputs.contains("reasoning") { o.push("reasoning", string_value(r)) },
+        .None => {},
+    }
+    o.finish()
+}
+
+fn dspy_signature(state: ModuleState) -> std.json.Value {
+    let fields = std.buf.new<std.json.Value>()
+    match state.signature {
+        .Some(sig) => {
+            for f in sig.outputs.clone() {
+                let fo = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+                fo.push("prefix", string_value("${f.name}:"))
+                fo.push("description", string_value(f.desc))
+                std.buf.push(mut fields, fo.finish())
+            }
+            for f in sig.inputs.clone() {
+                let fo = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+                fo.push("prefix", string_value("${f.name}:"))
+                fo.push("description", string_value(f.desc))
+                std.buf.push(mut fields, fo.finish())
+            }
+        },
+        .None => {},
+    }
+    let o = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    o.push("instructions", string_value(state.instruction.clone()))
+    o.push("fields", .List { items: fields })
+    o.finish()
+}
+
+/// Export compiled modules as a DSPy 3.5 state-only `.json` document.
+/// Each module becomes a predictor key with `traces`, `train`, `demos`, `signature`, and `lm`.
+pub fn export_dspy_state(program: CompiledProgram, dspy_version: str) -> str {
+    let root = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    for m in program.modules.clone() {
+        let pred = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        pred.push("traces", empty_list())
+        pred.push("train", empty_list())
+        let demos = std.buf.new<std.json.Value>()
+        for d in m.demos.clone() {
+            std.buf.push(mut demos, dspy_demo(d))
+        }
+        pred.push("demos", .List { items: demos })
+        pred.push("signature", dspy_signature(m.clone()))
+        pred.push("lm", .Null)
+        root.push(m.module_id.clone(), pred.finish())
+    }
+    let versions = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    versions.push("python", string_value("3.13"))
+    versions.push("dspy", string_value(dspy_version))
+    versions.push("cloudpickle", string_value("3.1"))
+    let meta = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    meta.push("dependency_versions", versions.finish())
+    root.push("metadata", meta.finish())
+    std.json.encode_pretty(root.finish())
+}
+
+fn map_from_json_object(v: std.json.Value) -> Map<str, std.json.Value> {
+    object_to_map(v)
+}
+
+/// Import DSPy state-only JSON into per-module states (instruction and demos).
+pub fn import_dspy_state(text: str) -> Vec<ModuleState> fails { std.json.Bad } {
+    let root = std.json.Value.parse(text)?
+    let out = Vec.new<ModuleState>()
+    match root {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0..ks.len() {
+                let key = ks[i].clone()
+                if key == "metadata" {
+                    continue
+                }
+                if i >= vs.len() {
+                    continue
+                }
+                let pred = vs[i].clone()
+                let instruction = ""
+                match pred.get_view("signature") {
+                    .Some(sig) => match sig.get_view("instructions") {
+                        .Some(t) => match t.as_str() {
+                            .Some(s) => instruction = s.clone(),
+                            .None => {},
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+                let demos = Vec.new<Demo>()
+                match pred.get_view("demos") {
+                    .Some(dv) => match dv.clone() {
+                        .List { items } => {
+                            for item in std.buf.view_of(items) {
+                                let flat = map_from_json_object(item.clone())
+                                demos.push(Demo {
+                                    inputs: flat.clone(),
+                                    outputs: flat.clone(),
+                                    rationale: Option.None,
+                                    score: 0.0,
+                                })
+                            }
+                        },
+                        _ => {},
+                    },
+                    .None => {},
+                }
+                out.push(ModuleState {
+                    module_id: key,
+                    instruction: instruction,
+                    demos: demos,
+                    signature: Option.None,
+                })
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Apply imported DSPy module states onto a compiled program by module id.
+pub fn merge_dspy_states(program: CompiledProgram, states: Vec<ModuleState>) -> CompiledProgram {
+    let current = program.clone()
+    for s in states {
+        let existing = find_module_state(current.clone(), s.module_id.clone())
+        match existing {
+            .Some(old) => {
+                let merged = ModuleState {
+                    module_id: old.module_id.clone(),
+                    instruction: if s.instruction.is_empty() { old.instruction.clone() } else { s.instruction.clone() },
+                    demos: if s.demos.is_empty() { old.demos.clone() } else { s.demos.clone() },
+                    signature: old.signature.clone(),
+                }
+                current = replace_module_state(current, merged)
+            },
+            .None => {},
+        }
+    }
+    current
+}

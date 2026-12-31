@@ -1,0 +1,287 @@
+/// Parse `assay.toml` declarative program specs.
+namespace assay.core
+
+/// Error raised when `assay.toml` is missing fields or has invalid values.
+@derive(Eq, Show, std.Json)
+pub struct SpecError {
+    pub message: str
+}
+
+fn table(v: toml.Value, key: str) -> Option<toml.Value> {
+    match v {
+        .Table { entries } => {
+            for e in entries {
+                if e.key == key {
+                    return .Some(e.value.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn get_str(v: toml.Value, key: str) -> Option<str> {
+    match table(v, key) {
+        .Some(tv) => match tv {
+            .Str { v } => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn get_int(v: toml.Value, key: str) -> Option<i64> {
+    match table(v, key) {
+        .Some(tv) => match tv {
+            .Int { v } => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn get_float(v: toml.Value, key: str) -> Option<f64> {
+    match table(v, key) {
+        .Some(tv) => match tv {
+            .Float { v } => .Some(v),
+            .Int { v } => .Some(v.to_f64()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn get_bool(v: toml.Value, key: str) -> Option<bool> {
+    match table(v, key) {
+        .Some(tv) => match tv {
+            .Bool { v } => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn get_array(v: toml.Value, key: str) -> Vec<toml.Value> {
+    match table(v, key) {
+        .Some(tv) => match tv {
+            .Array { items } => items,
+            _ => Vec.new<toml.Value>(),
+        },
+        .None => Vec.new<toml.Value>(),
+    }
+}
+
+fn str_or(v: toml.Value, key: str, fallback: str) -> str {
+    get_str(v, key) ?? fallback.clone()
+}
+
+fn parse_field_type(text: str) -> FieldType fails { SpecError } {
+    let t = text.trim()
+    if t == "string" || t == "str" {
+        .String
+    } else if t == "int" || t == "integer" {
+        .Int
+    } else if t == "float" || t == "number" {
+        .Float
+    } else if t == "bool" || t == "boolean" {
+        .Bool
+    } else if t == "list" || t == "array" {
+        .List
+    } else if t == "json" || t == "object" {
+        .Json
+    } else if t.starts_with("enum(") && t.ends_with(")") {
+        let inner = t[5..(t.len() - 1)].trim()
+        let vals = Vec.new<str>()
+        for part in inner.split(",") {
+            let p = part.trim()
+            if !p.is_empty() {
+                vals.push(p.clone())
+            }
+        }
+        if vals.is_empty() {
+            fail SpecError { message: "field type '$text' has an empty enum list" }
+        }
+        .Enum { values: vals }
+    } else {
+        fail SpecError { message: "unknown field type '$text'" }
+    }
+}
+
+fn parse_field(v: toml.Value) -> FieldSpec fails { SpecError } {
+    let name = match get_str(v.clone(), "name") {
+        .Some(s) => s,
+        .None => fail SpecError { message: "field is missing required key 'name'" },
+    }
+    let type_text = get_str(v.clone(), "type") ?? "string"
+    let ft = parse_field_type(type_text)?
+    let base = FieldSpec {
+        name: name,
+        field_type: ft,
+        desc: get_str(v.clone(), "desc") ?? get_str(v.clone(), "description") ?? "",
+        required: get_bool(v.clone(), "required") ?? true,
+        default_value: Option.None,
+    }
+    match get_str(v.clone(), "default") {
+        .Some(raw) => match parse_field_text(base.clone(), raw) {
+            .Ok(val) => FieldSpec {
+                name: base.name.clone(),
+                field_type: base.field_type.clone(),
+                desc: base.desc.clone(),
+                required: base.required,
+                default_value: .Some(val),
+            },
+            .Err(e) => fail SpecError { message: "field '${base.name}': ${e.message}" },
+        },
+        .None => base,
+    }
+}
+
+fn parse_fields(items: Vec<toml.Value>) -> Vec<FieldSpec> fails { SpecError } {
+    let out = Vec.new<FieldSpec>()
+    for it in items {
+        out.push(parse_field(it)?)
+    }
+    out
+}
+
+fn parse_bindings(items: Vec<toml.Value>) -> Vec<Binding> fails { SpecError } {
+    let out = Vec.new<Binding>()
+    for it in items {
+        let input = match get_str(it.clone(), "input") {
+            .Some(s) => s,
+            .None => fail SpecError { message: "binding is missing 'input'" },
+        }
+        let source = match get_str(it.clone(), "source") {
+            .Some(s) => s,
+            .None => fail SpecError { message: "binding is missing 'source'" },
+        }
+        out.push(Binding { input: input, source: source })
+    }
+    out
+}
+
+fn parse_tools(items: Vec<toml.Value>) -> Vec<ToolSpec> fails { SpecError } {
+    let out = Vec.new<ToolSpec>()
+    for it in items {
+        let name = match get_str(it.clone(), "name") {
+            .Some(s) => s,
+            .None => fail SpecError { message: "tool is missing 'name'" },
+        }
+        let kind = get_str(it.clone(), "kind") ?? "command"
+        let command = get_str(it.clone(), "command") ?? ""
+        out.push(ToolSpec {
+            name: name,
+            description: get_str(it.clone(), "description") ?? "",
+            kind: kind,
+            command: command,
+        })
+    }
+    out
+}
+
+fn parse_module(v: toml.Value) -> ModuleSpec fails { SpecError } {
+    let id = match get_str(v.clone(), "id") {
+        .Some(s) => s,
+        .None => fail SpecError { message: "module is missing 'id'" },
+    }
+    let kind = get_str(v.clone(), "kind") ?? "predict"
+    if kind != "predict" && kind != "chain_of_thought" && kind != "react" {
+        fail SpecError { message: "module '$id' has unknown kind '$kind'" }
+    }
+    let inputs = parse_fields(get_array(v.clone(), "inputs"))?
+    let outputs = parse_fields(get_array(v.clone(), "outputs"))?
+    if outputs.is_empty() {
+        fail SpecError { message: "module '$id' must declare at least one output" }
+    }
+    let steps = get_int(v.clone(), "max_steps") ?? 8
+    ModuleSpec {
+        id: id,
+        kind: kind,
+        instruction: str_or(v.clone(), "instruction", ""),
+        inputs: inputs,
+        outputs: outputs,
+        bindings: parse_bindings(get_array(v.clone(), "bindings"))?,
+        tools: parse_tools(get_array(v.clone(), "tools"))?,
+        max_steps: if steps < 1 { 1 } else { steps.to_u64() },
+    }
+}
+
+fn parse_lm(v: toml.Value) -> LmConfig {
+    let rpm = get_int(v.clone(), "rpm_limit") ?? 0
+    let tpm = get_int(v.clone(), "tpm_limit") ?? 0
+    let conc = get_int(v.clone(), "max_concurrency") ?? 64
+    let provider = str_or(v.clone(), "provider", "openai")
+    let key_env = get_str(v.clone(), "api_key_env") ?? match provider {
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "gemini" => "GEMINI_API_KEY",
+        _ => "OPENAI_API_KEY",
+    }
+    LmConfig {
+        provider: provider,
+        model: str_or(v.clone(), "model", "gpt-4o-mini"),
+        base_url: str_or(v.clone(), "base_url", ""),
+        temperature: get_float(v.clone(), "temperature") ?? 0.0,
+        max_concurrency: if conc < 1 { 1 } else { conc.to_u64() },
+        rpm_limit: if rpm < 0 { 0 } else { rpm.to_u64() },
+        tpm_limit: if tpm < 0 { 0 } else { tpm.to_u64() },
+        cache_db: str_or(v.clone(), "cache_db", ".assay/cache.sqlite"),
+        api_key_env: key_env,
+    }
+}
+
+/// Parse a declarative `assay.toml` document into a ProgramSpec.
+pub fn parse_program_toml(text: str) -> ProgramSpec fails { SpecError } {
+    let root = try { toml.parse(text)? } catch { _ => fail SpecError { message: "assay.toml is not valid TOML" } }
+    let prog = match table(root.clone(), "program") {
+        .Some(p) => p,
+        .None => fail SpecError { message: "assay.toml is missing a [program] table" },
+    }
+    let lm_table = table(root.clone(), "lm") ?? toml.Value.Table { entries: Vec.new<toml.Entry>() }
+    let lm = parse_lm(lm_table)
+    let reflection: Option<LmConfig> = match table(root.clone(), "reflection_lm") {
+        .Some(r) => .Some(parse_lm(r)),
+        .None => .None,
+    }
+    let module_items = get_array(root.clone(), "modules")
+    if module_items.is_empty() {
+        fail SpecError { message: "assay.toml must define at least one [[modules]] entry" }
+    }
+    let modules = Vec.new<ModuleSpec>()
+    for item in module_items {
+        modules.push(parse_module(item)?)
+    }
+    ProgramSpec {
+        name: str_or(prog.clone(), "name", "assay_program"),
+        adapter: adapter_from_name(str_or(prog, "adapter", "xml")),
+        lm: lm,
+        reflection_lm: reflection,
+        modules: modules,
+    }
+}
+
+/// Return true when every pipeline binding points to an existing module and field.
+pub fn validate_bindings(spec: ProgramSpec) -> bool {
+    for m in spec.modules.clone() {
+        for b in m.bindings.clone() {
+            let dot = try { b.source.find(".")? } catch { std.NotFound { .. } => continue }
+            let mid = b.source[0..dot].clone()
+            let fname = b.source[(dot + 1)..].clone()
+            let found_output = false
+            for target in spec.modules.clone() {
+                if target.id == mid {
+                    for f in target.outputs {
+                        if f.name == fname {
+                            found_output = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !found_output {
+                return false
+            }
+        }
+    }
+    true
+}

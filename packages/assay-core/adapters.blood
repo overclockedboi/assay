@@ -1,0 +1,474 @@
+/// DSPy 3.5-style adapters: XML (default), Chat markers, and JSON.
+namespace assay.core
+
+/// Human-readable type name for prompts.
+pub fn field_type_text(f: FieldSpec) -> str {
+    match f.field_type.clone() {
+        .String => "string",
+        .Int => "int",
+        .Float => "float",
+        .Bool => "bool",
+        .Enum { values } => "one of: ${std.text.join(values, ", ")}",
+        .List => "JSON array",
+        .Json => "JSON value",
+    }
+}
+
+/// Compact JSON schema hint for one field (used by JSONAdapter).
+pub fn field_schema(f: FieldSpec) -> std.json.Value {
+    let kind = match f.field_type.clone() {
+        .String => "string",
+        .Int => "integer",
+        .Float => "number",
+        .Bool => "boolean",
+        .Enum { values } => {
+            let arr = std.buf.new<std.json.Value>()
+            for v in values {
+                std.buf.push(mut arr, std.json.Value.Str { value: v.clone() })
+            }
+            let o = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+            o.push("type", std.json.Value.Str { value: "string" })
+            o.push("enum", std.json.Value.List { items: arr })
+            return o.finish()
+        },
+        .List => "array",
+        .Json => "object",
+    }
+    let o = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    o.push("type", std.json.Value.Str { value: kind })
+    if !f.desc.is_empty() {
+        o.push("description", std.json.Value.Str { value: f.desc.clone() })
+    }
+    o.finish()
+}
+
+/// Remove surrounding markdown code fences and extra whitespace.
+pub fn strip_fences(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("```") {
+        let lines = t.lines()
+        let out = ""
+        let skipped_first = false
+        for line in lines {
+            if !skipped_first {
+                skipped_first = true
+                continue
+            }
+            let l = line.trim()
+            if l.starts_with("```") {
+                continue
+            }
+            if out.is_empty() {
+                out = l.clone()
+            } else {
+                out = "$out\n$l"
+            }
+        }
+        return out.trim().clone()
+    }
+    t.clone()
+}
+
+/// Render a lookup-map value as text.
+pub fn lookup_text(m: Map<str, std.json.Value>, key: str) -> Option<str> {
+    match m.get_view(key) {
+        .Some(v) => .Some(value_to_text(v.to_owned())),
+        .None => .None,
+    }
+}
+
+fn input_value(sig: Signature, inputs: Map<str, std.json.Value>, i: u64) -> std.json.Value fails { ParseError } {
+    let f = sig.inputs[i].clone()
+    match inputs.get_view(f.name) {
+        .Some(v) => v.to_owned(),
+        .None => match f.default_value {
+            .Some(v) => v.clone(),
+            .None => if f.required {
+                fail ParseError { message: "missing input field '${f.name}'" }
+            } else {
+                std.json.Value.Null
+            },
+        },
+    }
+}
+
+/// Render field names, types, and descriptions for prompts.
+pub fn describe_fields(fields: Vec<FieldSpec>) -> str {
+    let out = ""
+    for f in fields {
+        let line = "  ${f.name} (${field_type_text(f.clone())})"
+        if f.desc.is_empty() {
+            if out.is_empty() { out = line } else { out = "$out\n$line" }
+        } else {
+            if out.is_empty() { out = "$line: ${f.desc}" } else { out = "$out\n$line: ${f.desc}" }
+        }
+    }
+    out
+}
+
+fn xml_fields(fields: Vec<FieldSpec>, values: Map<str, std.json.Value>) -> str {
+    let out = ""
+    for f in fields {
+        match values.get_view(f.name) {
+            .Some(v) => {
+                let line = "<${f.name}>${value_to_text(v.to_owned())}</${f.name}>"
+                if out.is_empty() { out = line } else { out = "$out\n$line" }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn chat_fields(fields: Vec<FieldSpec>, values: Map<str, std.json.Value>) -> str {
+    let out = ""
+    for f in fields {
+        match values.get_view(f.name) {
+            .Some(v) => {
+                let part = "[[ ## ${f.name} ## ]]\n${value_to_text(v.to_owned())}"
+                if out.is_empty() { out = part } else { out = "$out\n\n$part" }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn json_fields(fields: Vec<FieldSpec>, values: Map<str, std.json.Value>) -> str {
+    let o = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    for f in fields {
+        match values.get_view(f.name) {
+            .Some(v) => o.push(f.name.clone(), v.to_owned()),
+            .None => {},
+        }
+    }
+    o.finish().encode()
+}
+
+fn xml_system(sig: Signature, instruction: str) -> str {
+    let outs = ""
+    for f in sig.outputs {
+        let tag = "<${f.name}>"
+        if outs.is_empty() { outs = tag } else { outs = "$outs $tag" }
+    }
+    "Your input fields are:\n${describe_fields(sig.inputs.clone())}\n\nYour output fields are:\n${describe_fields(sig.outputs.clone())}\n\n${instruction}\n\nAll interactions are structured with XML-like tags. Requested output tags: $outs"
+}
+
+fn chat_system(sig: Signature, instruction: str) -> str {
+    let outs = ""
+    for f in sig.outputs {
+        if outs.is_empty() { outs = "[[ ## ${f.name} ## ]]" } else { outs = "$outs [[ ## ${f.name} ## ]]" }
+    }
+    "Your input fields are:\n${describe_fields(sig.inputs.clone())}\n\nYour output fields are:\n${describe_fields(sig.outputs.clone())}\n\n${instruction}\n\nRespond using the field markers. Output fields: $outs. End with [[ ## completed ## ]]."
+}
+
+fn json_system(sig: Signature, instruction: str) -> str {
+    "Your input fields are:\n${describe_fields(sig.inputs.clone())}\n\nYour output fields are:\n${describe_fields(sig.outputs.clone())}\n\n${instruction}\n\nRespond with ONLY a valid JSON object that has exactly these output keys: ${json_field_names(sig.outputs.clone())}. No markdown fences or extra text."
+}
+
+fn json_field_names(fields: Vec<FieldSpec>) -> str {
+    let out = ""
+    for f in fields {
+        if out.is_empty() { out = "\"${f.name}\"" } else { out = "$out, \"${f.name}\"" }
+    }
+    out
+}
+
+fn render_user(sig: Signature, inputs: Map<str, std.json.Value>, kind: AdapterKind) -> str fails { ParseError } {
+    let values = Map.new<str, std.json.Value>()
+    for i in 0..sig.inputs.len() {
+        let f = sig.inputs[i].clone()
+        let v = input_value(sig, inputs, i)?
+        values.insert(f.name.clone(), v)
+    }
+    match kind {
+        .Xml => {
+            let body = xml_fields(sig.inputs.clone(), values)
+            let outs = ""
+            for f in sig.outputs {
+                if outs.is_empty() { outs = "<${f.name}>...</${f.name}>" } else { outs = "$outs <${f.name}>...</${f.name}>" }
+            }
+            "$body\n\nRespond with: $outs"
+        },
+        .Chat => {
+            let body = chat_fields(sig.inputs.clone(), values)
+            let outs = ""
+            for f in sig.outputs {
+                if outs.is_empty() { outs = "[[ ## ${f.name} ## ]]" } else { outs = "$outs [[ ## ${f.name} ## ]]" }
+            }
+            "$body\n\nRespond with the output fields $outs and end with [[ ## completed ## ]]."
+        },
+        .Json => {
+            let body = json_fields(sig.inputs.clone(), values)
+            "Input:\n$body\n\nReturn a JSON object with keys: ${json_field_names(sig.outputs.clone())}."
+        },
+    }
+}
+
+fn render_assistant(sig: Signature, outputs: Map<str, std.json.Value>, kind: AdapterKind) -> str {
+    match kind {
+        .Xml => xml_fields(sig.outputs.clone(), outputs),
+        .Chat => "${chat_fields(sig.outputs.clone(), outputs)}\n\n[[ ## completed ## ]]",
+        .Json => json_fields(sig.outputs.clone(), outputs),
+    }
+}
+
+/// Build the chat messages for a signature invocation.
+pub fn format_messages(
+    sig: Signature,
+    instruction: str,
+    demos: Vec<Demo>,
+    inputs: Map<str, std.json.Value>,
+    kind: AdapterKind,
+) -> Vec<Message> fails { ParseError } {
+    let msgs = Vec.new<Message>()
+    let sys = match kind {
+        .Xml => xml_system(sig.clone(), instruction),
+        .Chat => chat_system(sig.clone(), instruction),
+        .Json => json_system(sig.clone(), instruction),
+    }
+    msgs.push(Message { role: "system", content: sys })
+    for d in demos {
+        let u = render_user(sig.clone(), d.inputs, kind)?
+        let a = render_assistant(sig.clone(), d.outputs, kind)
+        msgs.push(Message { role: "user", content: u })
+        msgs.push(Message { role: "assistant", content: a })
+    }
+    let final_user = render_user(sig.clone(), inputs, kind)?
+    msgs.push(Message { role: "user", content: final_user })
+    msgs
+}
+
+fn between(text: str, start: u64, end: u64) -> str {
+    if end <= start || end > text.len() { "" } else { text[start..end].clone() }
+}
+
+fn find_from(text: str, needle: str, from: u64) -> Option<u64> {
+    if from > text.len() { return .None }
+    let idx = try { text.find_from(needle, from)? } catch { std.NotFound { .. } => return .None }
+    .Some(idx)
+}
+
+fn parse_xml_fields(sig: Signature, text: str) -> Result<Map<str, std.json.Value>, ParseError> {
+    let out = Map.new<str, std.json.Value>()
+    let found_any = false
+    for f in sig.outputs {
+        let open = "<${f.name}>"
+        let close = "</${f.name}>"
+        let start = try { text.find(open)? } catch { std.NotFound { .. } => {
+            if f.required {
+                return .Err(ParseError { message: "XMLAdapter: missing tag <${f.name}>...</${f.name}> in response" })
+            }
+            continue
+        } }
+        let after = start + open.len()
+        let end = try { text.find_from(close, after)? } catch { std.NotFound { .. } => {
+            return .Err(ParseError { message: "XMLAdapter: tag <${f.name}> is not closed; expected </${f.name}>" })
+        } }
+        let raw = between(text, after, end).trim().clone()
+        found_any = true
+        match parse_field_text(f.clone(), raw) {
+            .Ok(v) => out.insert(f.name.clone(), v),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if !found_any && sig.outputs.len() > 0 {
+        return .Err(ParseError { message: "XMLAdapter: no requested output tags were found" })
+    }
+    .Ok(out)
+}
+
+fn parse_chat_fields(sig: Signature, text: str) -> Result<Map<str, std.json.Value>, ParseError> {
+    let out = Map.new<str, std.json.Value>()
+    let found_any = false
+    for f in sig.outputs {
+        let marker = "[[ ## ${f.name} ## ]]"
+        let start = try { text.find(marker)? } catch { std.NotFound { .. } => {
+            if f.required {
+                return .Err(ParseError { message: "ChatAdapter: missing marker [[ ## ${f.name} ## ]]" })
+            }
+            continue
+        } }
+        let after = start + marker.len()
+        let next_marker = find_from(text, "[[ ##", after)
+        let end_marker = find_from(text, "[[ ## completed ## ]]", after)
+        let end = match next_marker {
+            .Some(n) => n,
+            .None => text.len(),
+        }
+        let stop = match end_marker {
+            .Some(e) => if e < end { e } else { end },
+            .None => end,
+        }
+        let raw = between(text, after, stop).trim().clone()
+        found_any = true
+        match parse_field_text(f.clone(), raw) {
+            .Ok(v) => out.insert(f.name.clone(), v),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if !found_any && sig.outputs.len() > 0 {
+        return .Err(ParseError { message: "ChatAdapter: no field markers were found" })
+    }
+    .Ok(out)
+}
+
+fn parse_json_fields(sig: Signature, text: str) -> Result<Map<str, std.json.Value>, ParseError> {
+    let clean = strip_fences(text)
+    let start = find_from(clean, "{", 0) ?? return .Err(ParseError { message: "JSONAdapter: no JSON object found" })
+    let end = try { clean.rfind("}")? } catch { std.NotFound { .. } => return .Err(ParseError { message: "JSONAdapter: JSON object is not closed" }) } + 1
+    let raw = between(clean, start, end)
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
+        return .Err(ParseError { message: "JSONAdapter: response is not valid JSON" })
+    } }
+    if !parsed.is_object() {
+        return .Err(ParseError { message: "JSONAdapter: response must be a JSON object" })
+    }
+    let out = Map.new<str, std.json.Value>()
+    for f in sig.outputs {
+        match parsed.get_view(f.name) {
+            .Some(v) => match parse_field_value(f.clone(), v.to_owned()) {
+                .Ok(x) => out.insert(f.name.clone(), x),
+                .Err(e) => return .Err(e),
+            },
+            .None => if f.required {
+                return .Err(ParseError { message: "JSONAdapter: missing output field '${f.name}'" })
+            },
+        }
+    }
+    .Ok(out)
+}
+
+/// Validate and canonicalize a parsed JSON value against a field type.
+pub fn parse_field_value(f: FieldSpec, v: std.json.Value) -> Result<std.json.Value, ParseError> {
+    match f.field_type.clone() {
+        .String => match v.as_str() {
+            .Some(_) => .Ok(v.clone()),
+            .None => .Err(ParseError { message: "field '${f.name}' expects a string" }),
+        },
+        .Int => match v.as_i64() {
+            .Some(_) => .Ok(v.clone()),
+            .None => .Err(ParseError { message: "field '${f.name}' expects an integer" }),
+        },
+        .Float => match v.as_f64() {
+            .Some(_) => .Ok(v.clone()),
+            .None => .Err(ParseError { message: "field '${f.name}' expects a number" }),
+        },
+        .Bool => match v.as_bool() {
+            .Some(_) => .Ok(v.clone()),
+            .None => .Err(ParseError { message: "field '${f.name}' expects true or false" }),
+        },
+        .Enum { values } => match v.as_str() {
+            .Some(s) => {
+                for allowed in values {
+                    if s == allowed {
+                        return .Ok(std.json.Value.Str { value: allowed.clone() })
+                    }
+                }
+                for allowed in values {
+                    if std.text.eq_ignore_ascii_case(s, allowed) {
+                        return .Ok(std.json.Value.Str { value: allowed.clone() })
+                    }
+                }
+                .Err(ParseError { message: "field '${f.name}' must be ${std.text.join(values, ", ")}; got '$s'" })
+            },
+            .None => .Err(ParseError { message: "field '${f.name}' expects an enum string" }),
+        },
+        .List => if v.is_array() {
+            .Ok(v.clone())
+        } else {
+            .Err(ParseError { message: "field '${f.name}' expects a JSON array" })
+        },
+        .Json => .Ok(v.clone()),
+    }
+}
+
+/// Parse one textual field value according to its declared type.
+pub fn parse_field_text(f: FieldSpec, raw: str) -> Result<std.json.Value, ParseError> {
+    let t = raw.trim()
+    match f.field_type.clone() {
+        .String => .Ok(std.json.Value.Str { value: t.clone() }),
+        .Int => {
+            let n = try { std.num.parse_i64(t)? } catch {
+                std.Malformed { .. } => return .Err(ParseError { message: "field '${f.name}' expects an integer, got '$t'" }),
+                std.Overflow { .. } => return .Err(ParseError { message: "field '${f.name}' integer is out of range" }),
+            }
+            .Ok(std.json.Value.Number { value: std.json.Number { text: "$n" } })
+        },
+        .Float => {
+            let _ = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .Err(ParseError { message: "field '${f.name}' expects a number, got '$t'" }) }
+            .Ok(std.json.Value.Number { value: std.json.Number { text: t.clone() } })
+        },
+        .Bool => {
+            if std.text.eq_ignore_ascii_case(t, "true") {
+                .Ok(std.json.Value.Bool { value: true })
+            } else if std.text.eq_ignore_ascii_case(t, "false") {
+                .Ok(std.json.Value.Bool { value: false })
+            } else {
+                .Err(ParseError { message: "field '${f.name}' expects true or false, got '$t'" })
+            }
+        },
+        .Enum { values } => {
+            for allowed in values {
+                if t == allowed {
+                    return .Ok(std.json.Value.Str { value: allowed.clone() })
+                }
+            }
+            for allowed in values {
+                if std.text.eq_ignore_ascii_case(t, allowed) {
+                    return .Ok(std.json.Value.Str { value: allowed.clone() })
+                }
+            }
+            .Err(ParseError { message: "field '${f.name}' must be ${std.text.join(values, ", ")}; got '$t'" })
+        },
+        .List => {
+            let v = try { std.json.Value.parse(t)? } catch { std.json.Bad { .. } => return .Err(ParseError { message: "field '${f.name}' expects a JSON array" }) }
+            if v.is_array() { .Ok(v) } else { .Err(ParseError { message: "field '${f.name}' expects a JSON array" }) }
+        },
+        .Json => {
+            let v = try { std.json.Value.parse(t)? } catch { std.json.Bad { .. } => return .Err(ParseError { message: "field '${f.name}' expects valid JSON" }) }
+            .Ok(v)
+        },
+    }
+}
+
+/// Parse a raw LM response into typed signature outputs.
+pub fn parse_response(sig: Signature, text: str, kind: AdapterKind) -> Result<Map<str, std.json.Value>, ParseError> {
+    let clean = strip_fences(text)
+    match kind {
+        .Xml => {
+            match parse_xml_fields(sig.clone(), clean) {
+                .Ok(m) => .Ok(m),
+                .Err(e) => {
+                    // Tolerate models that answer with JSON or chat markers instead of XML.
+                    if clean.contains("{") {
+                        match parse_json_fields(sig.clone(), clean) {
+                            .Ok(m) => return .Ok(m),
+                            .Err(_) => {},
+                        }
+                    }
+                    if clean.contains("[[ ##") {
+                        match parse_chat_fields(sig.clone(), clean) {
+                            .Ok(m) => return .Ok(m),
+                            .Err(_) => {},
+                        }
+                    }
+                    .Err(e)
+                },
+            }
+        },
+        .Chat => match parse_chat_fields(sig.clone(), clean) {
+            .Ok(m) => .Ok(m),
+            .Err(e) => {
+                if clean.contains("{") {
+                    match parse_json_fields(sig.clone(), clean) {
+                        .Ok(m) => return .Ok(m),
+                        .Err(_) => {},
+                    }
+                }
+                .Err(e)
+            },
+        },
+        .Json => parse_json_fields(sig, clean),
+    }
+}

@@ -1,0 +1,453 @@
+/// Modules and pipeline execution over the LmClient and ToolRunner effects.
+namespace assay.core
+
+/// Return a copy of the signature with a leading `reasoning` output for ChainOfThought.
+pub fn with_cot(sig: Signature) -> Signature {
+    for f in sig.outputs {
+        if f.name == "reasoning" {
+            return sig.clone()
+        }
+    }
+    let outs = Vec.new<FieldSpec>()
+    outs.push(FieldSpec {
+        name: "reasoning",
+        field_type: .String,
+        desc: "Step-by-step reasoning before the final answer",
+        required: false,
+        default_value: Option.None,
+    })
+    for f in sig.outputs {
+        outs.push(f.clone())
+    }
+    Signature { name: sig.name.clone(), instruction: sig.instruction.clone(), inputs: sig.inputs.clone(), outputs: outs }
+}
+
+/// Build a signature from one declarative module.
+pub fn module_signature(spec: ModuleSpec) -> Signature {
+    let sig = Signature {
+        name: spec.id.clone(),
+        instruction: spec.instruction.clone(),
+        inputs: spec.inputs.clone(),
+        outputs: spec.outputs.clone(),
+    }
+    if spec.kind == "chain_of_thought" { with_cot(sig) } else { sig }
+}
+
+/// Build the request messages for one module call.
+pub fn build_messages(
+    sig: Signature,
+    instruction: str,
+    demos: Vec<Demo>,
+    inputs: Map<str, std.json.Value>,
+    kind: AdapterKind,
+) -> Vec<Message> fails { LmError } {
+    let msgs = try { format_messages(sig, instruction, demos, inputs, kind)? } catch {
+        ParseError { message } => fail LmError.Unsupported { message: "adapter format error: $message" },
+    }
+    msgs
+}
+
+/// Run one signature step and return typed outputs plus a full trace.
+pub fn predict(
+    sig: Signature,
+    instruction: str,
+    demos: Vec<Demo>,
+    inputs: Map<str, std.json.Value>,
+    kind: AdapterKind,
+    lm: LmConfig,
+    module_id: str,
+) -> Prediction needs { LmClient } fails { LmError } {
+    let msgs = build_messages(sig.clone(), instruction, demos.clone(), inputs.clone(), kind)?
+    let req = LmRequest {
+        provider: lm.provider.clone(),
+        model: lm.model.clone(),
+        messages: msgs.clone(),
+        temperature: lm.temperature,
+        max_tokens: 1024,
+        seed: Option.None,
+    }
+    let t0 = std.perf.now_ns()
+    let resp = LmClient.complete(req)?
+    let t1 = std.perf.now_ns()
+    let elapsed = (t1.to_f64() - t0.to_f64()) / 1_000_000.0
+    let outputs = Map.new<str, std.json.Value>()
+    let parse_ok = true
+    let parse_error = ""
+    let parsed = parse_response(sig.clone(), resp.text.clone(), kind)
+    let final_outputs = match parsed {
+        .Ok(m) => {
+            let _ = outputs
+            m
+        },
+        .Err(e) => {
+            parse_ok = false
+            parse_error = e.message.clone()
+            let _ = e
+            Map.new<str, std.json.Value>()
+        },
+    }
+    let usage = Usage {
+        prompt_tokens: resp.usage.prompt_tokens,
+        completion_tokens: resp.usage.completion_tokens,
+        cached_tokens: resp.usage.cached_tokens,
+        latency_ms: elapsed,
+        cost_usd: resp.usage.cost_usd,
+    }
+    let trace = StepTrace {
+        module_id: module_id.clone(),
+        signature: sig.name.clone(),
+        instruction: instruction.clone(),
+        rendered_messages: msgs,
+        raw_response: resp.text.clone(),
+        parsed_fields: clone_values(final_outputs.clone()),
+        parse_ok: parse_ok,
+        parse_error: parse_error.clone(),
+        tool_calls: Vec.new<str>(),
+        usage: usage,
+    }
+    Prediction {
+        outputs: final_outputs,
+        raw: resp.text.clone(),
+        parse_ok: parse_ok,
+        parse_error: parse_error,
+        usage: usage,
+        trace: trace,
+    }
+}
+
+fn find_tool(tools: Vec<ToolSpec>, name: str) -> Option<ToolSpec> {
+    for t in tools {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+fn extract_between(text: str, open: str, close: str) -> Option<str> {
+    let start = try { text.find(open)? } catch { std.NotFound { .. } => return .None }
+    let after = start + open.len()
+    let end = try { text.find_from(close, after)? } catch { std.NotFound { .. } => return .None }
+    .Some(text[after..end].trim().clone())
+}
+
+fn tool_call_from_text(text: str) -> Option<(str, str)> {
+    let raw = extract_between(text, "<tool_call>", "</tool_call>") ?? return .None
+    let v = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    let name = match v.get_view("name") {
+        .Some(n) => n.as_str() ?? return .None,
+        .None => return .None,
+    }
+    let args = match v.get_view("arguments") {
+        .Some(a) => match a.as_str() {
+            .Some(s) => s.clone(),
+            .None => a.encode(),
+        },
+        .None => "{}",
+    }
+    .Some((name.clone(), args))
+}
+
+fn react_system(sig: Signature, instruction: str, tools: Vec<ToolSpec>) -> str {
+    let tool_list = ""
+    for t in tools {
+        let line = "  ${t.name}: ${t.description}"
+        if tool_list.is_empty() { tool_list = line } else { tool_list = "$tool_list\n$line" }
+    }
+    let outs = ""
+    for f in sig.outputs {
+        let line = "  ${f.name} (${field_type_text(f.clone())})"
+        if outs.is_empty() { outs = line } else { outs = "$outs\n$line" }
+    }
+    "Your input fields are:\n${describe_fields(sig.inputs.clone())}\n\nYour output fields are:\n$outs\n\n${instruction}\n\nTools:\n$tool_list\n\nTo call a tool, reply with <tool_call>{\"name\": \"tool_name\", \"arguments\": \"...\"}</tool_call>. After you receive an observation, either call another tool or give the final answer using XML tags like <field>value</field>."
+}
+
+fn history_text(msgs: Vec<Message>) -> str {
+    let out = ""
+    for m in msgs {
+        if m.role == "assistant" || m.role == "user" {
+            let line = "[${m.role}] ${m.content}"
+            if out.is_empty() { out = line } else { out = "$out\n$line" }
+        }
+    }
+    out
+}
+
+fn react_inputs_text(sig: Signature, inputs: Map<str, std.json.Value>) -> str {
+    let out = ""
+    for f in sig.inputs {
+        match inputs.get_view(f.name) {
+            .Some(v) => {
+                let line = "<${f.name}>${value_to_text(v.to_owned())}</${f.name}>"
+                if out.is_empty() { out = line } else { out = "$out\n$line" }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Run a ReAct module: thought -> tool_call -> observation loop with a step budget.
+pub fn run_react(
+    sig: Signature,
+    instruction: str,
+    inputs: Map<str, std.json.Value>,
+    tools: Vec<ToolSpec>,
+    max_steps: u64,
+    kind: AdapterKind,
+    lm: LmConfig,
+    module_id: str,
+) -> Prediction needs { LmClient, ToolRunner } fails { LmError } {
+    let sys = react_system(sig.clone(), instruction.clone(), tools.clone())
+    let base = "Inputs:\n${react_inputs_text(sig.clone(), inputs.clone())}\n\nGive your final answer with requested output tags."
+    let transcript = ""
+    let calls = Vec.new<str>()
+    let total_usage = zero_usage()
+    let last_text = ""
+    let steps = if max_steps == 0 { 8 } else { max_steps }
+    let done = false
+    for _ in 0..steps {
+        let user = if transcript.is_empty() { base.clone() } else { "$base\n\n$transcript" }
+        let msgs = Vec.new<Message>()
+        msgs.push(Message { role: "system", content: sys.clone() })
+        msgs.push(Message { role: "user", content: user })
+        let req = LmRequest {
+            provider: lm.provider.clone(),
+            model: lm.model.clone(),
+            messages: msgs.clone(),
+            temperature: lm.temperature,
+            max_tokens: 1024,
+            seed: Option.None,
+        }
+        let t0 = std.perf.now_ns()
+        let resp = LmClient.complete(req)?
+        let t1 = std.perf.now_ns()
+        let elapsed = (t1.to_f64() - t0.to_f64()) / 1_000_000.0
+        let u = Usage {
+            prompt_tokens: resp.usage.prompt_tokens,
+            completion_tokens: resp.usage.completion_tokens,
+            cached_tokens: resp.usage.cached_tokens,
+            latency_ms: elapsed,
+            cost_usd: resp.usage.cost_usd,
+        }
+        total_usage = add_usage(total_usage, u)
+        last_text = resp.text.clone()
+        match tool_call_from_text(resp.text.clone()) {
+            .Some(pair) => {
+                let name = pair.0
+                let args = pair.1
+                calls.push("tool:${name}".clone())
+                let observation = match find_tool(tools.clone(), name.clone()) {
+                    .Some(tool) => try { ToolRunner.run(tool, args.clone())? } catch {
+                        ToolError.Failed { message } => "ERROR: $message",
+                        ToolError.UnknownTool { name } => "ERROR: unknown tool '$name'",
+                    },
+                    .None => "ERROR: unknown tool '$name'".clone(),
+                }
+                let next = history_text(msgs.clone())
+                if transcript.is_empty() {
+                    transcript = "$next\n[assistant] ${resp.text}\n[user] Observation: $observation"
+                } else {
+                    transcript = "$transcript\n$next\n[assistant] ${resp.text}\n[user] Observation: $observation"
+                }
+            },
+            .None => {
+                done = true
+                break
+            },
+        }
+    }
+    let _ = done
+    let outputs = Map.new<str, std.json.Value>()
+    let parse_ok = true
+    let parse_error = ""
+    match parse_response(sig.clone(), last_text.clone(), kind) {
+        .Ok(m) => {
+            outputs.clear()
+            for k in m.keys_view() {
+                match m.get_view(k) {
+                    .Some(v) => outputs.insert(k.clone(), v.to_owned()),
+                    .None => {},
+                }
+            }
+        },
+        .Err(e) => {
+            parse_ok = false
+            parse_error = e.message.clone()
+        },
+    }
+    let trace = StepTrace {
+        module_id: module_id.clone(),
+        signature: sig.name.clone(),
+        instruction: instruction.clone(),
+        rendered_messages: Vec.new<Message>(),
+        raw_response: last_text.clone(),
+        parsed_fields: clone_values(outputs.clone()),
+        parse_ok: parse_ok,
+        parse_error: parse_error.clone(),
+        tool_calls: calls,
+        usage: total_usage,
+    }
+    Prediction {
+        outputs: outputs,
+        raw: last_text,
+        parse_ok: parse_ok,
+        parse_error: parse_error,
+        usage: total_usage,
+        trace: trace,
+    }
+}
+
+fn find_binding(bindings: Vec<Binding>, input: str) -> Option<str> {
+    for b in bindings {
+        if b.input == input {
+            return .Some(b.source.clone())
+        }
+    }
+    .None
+}
+
+fn resolve_input(
+    field: FieldSpec,
+    bindings: Vec<Binding>,
+    original: Map<str, std.json.Value>,
+    values: Map<str, std.json.Value>,
+) -> Option<std.json.Value> {
+    let source = find_binding(bindings, field.name.clone()) ?? field.name.clone()
+    // Qualified name: module_id.field
+    let dot = try { source.find(".")? } catch { std.NotFound { .. } => {
+        // Plain name: prefer an upstream output, then the original input.
+        match values.get_view(source) {
+            .Some(v) => return .Some(v.to_owned()),
+            .None => {},
+        }
+        match original.get_view(source) {
+            .Some(v) => return .Some(v.to_owned()),
+            .None => {},
+        }
+        return .None
+    } }
+    let mid = source[0..dot].clone()
+    let fname = source[(dot + 1)..].clone()
+    let qual = "$mid.$fname"
+    match values.get_view(qual) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Look up the compiled state for a module id.
+pub fn find_module_state(program: CompiledProgram, module_id: str) -> Option<ModuleState> {
+    for m in program.modules {
+        if m.module_id == module_id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+/// Create a baseline compiled program from a program spec.
+pub fn baseline_program(spec: ProgramSpec) -> CompiledProgram {
+    let mods = Vec.new<ModuleState>()
+    for m in spec.modules {
+        mods.push(ModuleState {
+            module_id: m.id.clone(),
+            instruction: m.instruction.clone(),
+            demos: Vec.new<Demo>(),
+            signature: .Some(module_signature(m.clone())),
+        })
+    }
+    CompiledProgram {
+        name: spec.name.clone(),
+        adapter: adapter_name(spec.adapter),
+        modules: mods,
+        optimizer: "none",
+        baseline_score: 0.0,
+        best_score: 0.0,
+        history: Vec.new<f64>(),
+    }
+}
+
+/// Return a copy of a compiled program with one module replaced.
+pub fn replace_module_state(program: CompiledProgram, state: ModuleState) -> CompiledProgram {
+    let mods = Vec.new<ModuleState>()
+    let replaced = false
+    for m in program.modules {
+        if m.module_id == state.module_id {
+            mods.push(state.clone())
+            replaced = true
+        } else {
+            mods.push(m.clone())
+        }
+    }
+    if !replaced {
+        mods.push(state.clone())
+    }
+    CompiledProgram {
+        name: program.name.clone(),
+        adapter: program.adapter.clone(),
+        modules: mods,
+        optimizer: program.optimizer.clone(),
+        baseline_score: program.baseline_score,
+        best_score: program.best_score,
+        history: program.history.clone(),
+    }
+}
+
+/// Run a full declarative program with a compiled state.
+pub fn run_program(
+    spec: ProgramSpec,
+    compiled: CompiledProgram,
+    inputs: Map<str, std.json.Value>,
+) -> RunResult needs { LmClient, ToolRunner } fails { LmError } {
+    let steps = Vec.new<Prediction>()
+    let values = Map.new<str, std.json.Value>()
+    let prev = Map.new<str, std.json.Value>()
+    let total = zero_usage()
+    for m in spec.modules {
+        let module_inputs = Map.new<str, std.json.Value>()
+        for f in m.inputs {
+            match resolve_input(f.clone(), m.bindings.clone(), inputs.clone(), values.clone()) {
+                .Some(v) => module_inputs.insert(f.name.clone(), v),
+                .None => {},
+            }
+        }
+        let state = find_module_state(compiled.clone(), m.id.clone())
+        let instruction = match state {
+            .Some(s) => if s.instruction.is_empty() { m.instruction.clone() } else { s.instruction.clone() },
+            .None => m.instruction.clone(),
+        }
+        let demos = match state {
+            .Some(s) => s.demos.clone(),
+            .None => Vec.new<Demo>(),
+        }
+        let sig = module_signature(m.clone())
+        let pred = if m.kind == "react" {
+            run_react(
+                sig,
+                instruction,
+                module_inputs,
+                m.tools.clone(),
+                m.max_steps,
+                spec.adapter,
+                spec.lm.clone(),
+                m.id.clone(),
+            )?
+        } else {
+            predict(sig, instruction, demos, module_inputs, spec.adapter, spec.lm.clone(), m.id.clone())?
+        }
+        for k in pred.outputs.keys_view() {
+            match pred.outputs.get_view(k) {
+                .Some(v) => {
+                    values.insert("${m.id}.$k", v.to_owned())
+                    values.insert(k.clone(), v.to_owned())
+                    prev.insert(k.clone(), v.to_owned())
+                },
+                .None => {},
+            }
+        }
+        total = add_usage(total, pred.usage)
+        steps.push(pred)
+    }
+    RunResult { outputs: prev, steps: steps, usage: total }
+}
