@@ -1,0 +1,352 @@
+/// BootstrapFewShot and BootstrapRS optimizers.
+namespace assay.opt
+
+fn subset_from_pool(pool: Vec<assay.core.Demo>, trial_seed: u64, size: u64) -> Vec<assay.core.Demo> {
+    let order = shuffled_indices(pool.len(), trial_seed)
+    let out = Vec.new<assay.core.Demo>()
+    let limit = std.num.min(size, pool.len())
+    for i in 0..order.len() {
+        if out.len() >= limit {
+            break
+        }
+        out.push(pool[order[i]].clone())
+    }
+    out
+}
+
+/// BootstrapFewShot: run a teacher with labeled seed demos, collect trace-verified
+/// demonstrations, then evaluate seeded candidate demo subsets on validation and keep
+/// the best one.
+pub fn bootstrap_few_shot(
+    spec: assay.core.ProgramSpec,
+    train: Vec<assay.core.Example>,
+    val: Vec<assay.core.Example>,
+    config: BootstrapFewShotConfig,
+) -> OptimizeResult needs { assay.core.LmClient, assay.core.ToolRunner, Scorer, std.tasks.Tasks, std.sys.Fs } fails { OptError } {
+    let module_id = require_module(spec.clone())?
+    let baseline = assay.core.baseline_program(spec.clone())
+    let baseline_instruction = module_instruction(baseline.clone(), module_id.clone(), spec.modules[0].instruction.clone())
+    let optimizer = "bootstrap_few_shot"
+    let run_id = effective_run_id(spec.clone(), optimizer, config.run_id.clone())
+    let db = config.checkpoint_db.trim().clone()
+    let track = !db.is_empty()
+    let threshold = std.num.clamp(config.metric_threshold, 0.0, 1.0)
+    let max_total = config.max_bootstrapped_demos + config.max_labeled_demos
+    let max_candidates = if config.max_candidates == 0 { 1 } else { config.max_candidates }
+    let resumed = false
+    let created_ms = now_ms()
+    let baseline_score = 0.0
+    let best_score = 0.0
+    let best_program = baseline.clone()
+    let trials = Vec.new<TrialResult>()
+    let metric_calls: u64 = 0
+    let cost_usd = 0.0
+
+    if track && config.resume {
+        match load_opt_run(db.clone(), run_id.clone())? {
+            .Some(record) => {
+                baseline_score = record.baseline_score
+                best_score = record.best_score
+                created_ms = record.created_ms
+                let parsed: Result<assay.core.CompiledProgram, std.json.Bad> = try assay.core.compiled_from_json(record.payload.clone())
+                match parsed {
+                    .Ok(program) => { best_program = program },
+                    .Err(_) => fail OptError { message: "checkpoint payload for run '$run_id' is not a compiled program" },
+                }
+                let loaded = load_trial_results(db.clone(), run_id.clone())?
+                for trial in loaded {
+                    trials.push(trial.clone())
+                }
+                resumed = true
+            },
+            .None => {},
+        }
+    }
+
+    if !resumed {
+        let base_report = evaluate(spec.clone(), baseline.clone(), val.clone(), config.max_concurrency)
+        baseline_score = base_report.summary.mean_score
+        best_score = baseline_score
+        metric_calls += base_report.summary.count
+        cost_usd += base_report.summary.cost_usd
+        if track {
+            save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, baseline_score, best_score, assay.core.compiled_to_json(best_program.clone()), created_ms)?
+        }
+    }
+
+    let rollout = teacher_rollout(
+        spec.clone(),
+        baseline.clone(),
+        module_id.clone(),
+        baseline_instruction.clone(),
+        train.clone(),
+        config.max_labeled_demos,
+        config.max_bootstrapped_demos,
+        threshold,
+        config.max_concurrency,
+    )
+    metric_calls += rollout.report.summary.count
+    cost_usd += rollout.report.summary.cost_usd
+    let pool = if max_total == 0 { Vec.new<assay.core.Demo>() } else { take_demos(rollout.combined.clone(), max_total) }
+
+    let start = trials.len()
+    for k in start..max_candidates {
+        let subset = if max_total == 0 {
+            Vec.new<assay.core.Demo>()
+        } else if k == 0 {
+            subset_from_pool(pool.clone(), config.seed ^ 0x9e3779b97f4a7c15, pool.len())
+        } else {
+            let (_, mixed) = next_rand(config.seed ^ k ^ 0x9e3779b97f4a7c15)
+            let size = 1 + (mixed % max_total)
+            subset_from_pool(pool.clone(), mixed, size)
+        }
+        let candidate = program_candidate(baseline.clone(), module_id.clone(), baseline_instruction.clone(), subset.clone())
+        let report = evaluate(spec.clone(), candidate.clone(), val.clone(), config.max_concurrency)
+        metric_calls += report.summary.count
+        cost_usd += report.summary.cost_usd
+        let score = report.summary.mean_score
+        let trial = TrialResult {
+            trial_index: k,
+            optimizer: optimizer.clone(),
+            label: "candidate ${k + 1}",
+            score: score,
+            generation: 0,
+            instruction: baseline_instruction.clone(),
+            demo_count: subset.len(),
+            parent: Option.None,
+        }
+        trials.push(trial.clone())
+        if score > best_score {
+            best_score = score
+            best_program = candidate.clone()
+        }
+        if track {
+            save_trial_result(db.clone(), run_id.clone(), trial)?
+            save_opt_run(
+                db.clone(),
+                run_id.clone(),
+                spec.clone(),
+                optimizer,
+                baseline_score,
+                best_score,
+                assay.core.compiled_to_json(best_program.clone()),
+                created_ms,
+            )?
+        }
+    }
+
+    let final_report = evaluate(spec.clone(), best_program.clone(), val.clone(), config.max_concurrency)
+    metric_calls += final_report.summary.count
+    cost_usd += final_report.summary.cost_usd
+    best_score = final_report.summary.mean_score
+    let history = Vec.new<f64>()
+    history.push(baseline_score)
+    let lineage = Vec.new<LineageEntry>()
+    lineage.push(LineageEntry {
+        candidate_id: 0,
+        parent_id: Option.None,
+        generation: 0,
+        mutation: "baseline",
+        score: baseline_score,
+        minibatch_score: 0.0,
+        instruction: baseline_instruction.clone(),
+        demo_count: 0,
+    })
+    for trial in trials.clone() {
+        history.push(trial.score)
+        lineage.push(LineageEntry {
+            candidate_id: trial.trial_index + 1,
+            parent_id: Option.None,
+            generation: 0,
+            mutation: "demo_subset",
+            score: trial.score,
+            minibatch_score: 0.0,
+            instruction: trial.instruction.clone(),
+            demo_count: trial.demo_count,
+        })
+    }
+    let program = finalize_program(best_program.clone(), optimizer, baseline_score, best_score, history)
+    if track {
+        save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, baseline_score, best_score, assay.core.compiled_to_json(program.clone()), created_ms)?
+    }
+    OptimizeResult {
+        program: program,
+        baseline_score: baseline_score,
+        best_score: best_score,
+        validation: final_report,
+        trials: trials,
+        lineage: lineage,
+        metric_calls: metric_calls,
+        generations: 0,
+        cost_usd: cost_usd,
+        resumed: resumed,
+    }
+}
+
+/// BootstrapRS: collect teacher-verified and labeled demos, then try seeded random demo
+/// subsets on validation and keep the best subset.
+pub fn bootstrap_random_search(
+    spec: assay.core.ProgramSpec,
+    train: Vec<assay.core.Example>,
+    val: Vec<assay.core.Example>,
+    config: BootstrapRSConfig,
+) -> OptimizeResult needs { assay.core.LmClient, assay.core.ToolRunner, Scorer, std.tasks.Tasks, std.sys.Fs } fails { OptError } {
+    let module_id = require_module(spec.clone())?
+    let baseline = assay.core.baseline_program(spec.clone())
+    let baseline_instruction = module_instruction(baseline.clone(), module_id.clone(), spec.modules[0].instruction.clone())
+    let optimizer = "bootstrap_random_search"
+    let run_id = effective_run_id(spec.clone(), optimizer, config.run_id.clone())
+    let db = config.checkpoint_db.trim().clone()
+    let track = !db.is_empty()
+    let threshold = std.num.clamp(config.metric_threshold, 0.0, 1.0)
+    let max_demos = if config.max_demos == 0 { 1 } else { config.max_demos }
+    let resumed = false
+    let created_ms = now_ms()
+    let baseline_score = 0.0
+    let best_score = 0.0
+    let best_program = baseline.clone()
+    let trials = Vec.new<TrialResult>()
+    let metric_calls: u64 = 0
+    let cost_usd = 0.0
+
+    if track && config.resume {
+        match load_opt_run(db.clone(), run_id.clone())? {
+            .Some(record) => {
+                baseline_score = record.baseline_score
+                best_score = record.best_score
+                created_ms = record.created_ms
+                let parsed: Result<assay.core.CompiledProgram, std.json.Bad> = try assay.core.compiled_from_json(record.payload.clone())
+                match parsed {
+                    .Ok(program) => { best_program = program },
+                    .Err(_) => fail OptError { message: "checkpoint payload for run '$run_id' is not a compiled program" },
+                }
+                let loaded = load_trial_results(db.clone(), run_id.clone())?
+                for trial in loaded {
+                    trials.push(trial.clone())
+                }
+                resumed = true
+            },
+            .None => {},
+        }
+    }
+
+    if !resumed {
+        let base_report = evaluate(spec.clone(), baseline.clone(), val.clone(), config.max_concurrency)
+        baseline_score = base_report.summary.mean_score
+        best_score = baseline_score
+        metric_calls += base_report.summary.count
+        cost_usd += base_report.summary.cost_usd
+        if track {
+            save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, baseline_score, best_score, assay.core.compiled_to_json(best_program.clone()), created_ms)?
+        }
+    }
+
+    let rollout = teacher_rollout(
+        spec.clone(),
+        baseline.clone(),
+        module_id.clone(),
+        baseline_instruction.clone(),
+        train.clone(),
+        config.max_labeled_demos,
+        config.max_bootstrapped_demos,
+        threshold,
+        config.max_concurrency,
+    )
+    metric_calls += rollout.report.summary.count
+    cost_usd += rollout.report.summary.cost_usd
+    let merged = Vec.new<assay.core.Demo>()
+    for demo in rollout.verified.clone() {
+        merged.push(demo.clone())
+    }
+    for example in train.clone() {
+        merged.push(expected_demo(example.clone(), 1.0))
+    }
+    let pool = dedupe_demos(merged)
+
+    let start = trials.len()
+    for k in start..config.num_trials {
+        let (_, mixed) = next_rand(config.seed ^ k ^ 0x9e3779b97f4a7c15)
+        let requested = 1 + (k % max_demos)
+        let subset = subset_from_pool(pool.clone(), mixed, requested)
+        let candidate = program_candidate(baseline.clone(), module_id.clone(), baseline_instruction.clone(), subset.clone())
+        let report = evaluate(spec.clone(), candidate.clone(), val.clone(), config.max_concurrency)
+        metric_calls += report.summary.count
+        cost_usd += report.summary.cost_usd
+        let score = report.summary.mean_score
+        let trial = TrialResult {
+            trial_index: k,
+            optimizer: optimizer.clone(),
+            label: "random subset ${k + 1}",
+            score: score,
+            generation: 0,
+            instruction: baseline_instruction.clone(),
+            demo_count: subset.len(),
+            parent: Option.None,
+        }
+        trials.push(trial.clone())
+        if score > best_score {
+            best_score = score
+            best_program = candidate.clone()
+        }
+        if track {
+            save_trial_result(db.clone(), run_id.clone(), trial)?
+            save_opt_run(
+                db.clone(),
+                run_id.clone(),
+                spec.clone(),
+                optimizer,
+                baseline_score,
+                best_score,
+                assay.core.compiled_to_json(best_program.clone()),
+                created_ms,
+            )?
+        }
+    }
+
+    let final_report = evaluate(spec.clone(), best_program.clone(), val.clone(), config.max_concurrency)
+    metric_calls += final_report.summary.count
+    cost_usd += final_report.summary.cost_usd
+    best_score = final_report.summary.mean_score
+    let history = Vec.new<f64>()
+    history.push(baseline_score)
+    let lineage = Vec.new<LineageEntry>()
+    lineage.push(LineageEntry {
+        candidate_id: 0,
+        parent_id: Option.None,
+        generation: 0,
+        mutation: "baseline",
+        score: baseline_score,
+        minibatch_score: 0.0,
+        instruction: baseline_instruction.clone(),
+        demo_count: 0,
+    })
+    for trial in trials.clone() {
+        history.push(trial.score)
+        lineage.push(LineageEntry {
+            candidate_id: trial.trial_index + 1,
+            parent_id: Option.None,
+            generation: 0,
+            mutation: "random_demo_subset",
+            score: trial.score,
+            minibatch_score: 0.0,
+            instruction: trial.instruction.clone(),
+            demo_count: trial.demo_count,
+        })
+    }
+    let program = finalize_program(best_program.clone(), optimizer, baseline_score, best_score, history)
+    if track {
+        save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, baseline_score, best_score, assay.core.compiled_to_json(program.clone()), created_ms)?
+    }
+    OptimizeResult {
+        program: program,
+        baseline_score: baseline_score,
+        best_score: best_score,
+        validation: final_report,
+        trials: trials,
+        lineage: lineage,
+        metric_calls: metric_calls,
+        generations: 0,
+        cost_usd: cost_usd,
+        resumed: resumed,
+    }
+}

@@ -102,7 +102,8 @@ pub enum LmError {
 }
 
 /// The effect every LM backend implements. Tests provide deterministic layers.
-pub service LmClient {
+/// Marked `shareable` so parallel evaluators can call it inside task workers.
+pub shareable service LmClient {
     fn complete(req: LmRequest) -> LmResponse fails { LmError }
 }
 
@@ -155,7 +156,8 @@ pub enum ToolError {
 }
 
 /// The effect that executes ReAct tools. Tests provide a deterministic layer.
-pub service ToolRunner default ToolRunner.Disabled {
+/// Marked `shareable` so parallel evaluators can run ReAct modules in workers.
+pub shareable service ToolRunner default ToolRunner.Disabled {
     fn run(tool: ToolSpec, arguments: str) -> str fails { ToolError }
 }
 

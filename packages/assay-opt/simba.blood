@@ -1,0 +1,431 @@
+/// SIMBA: high-variance minibatch mining, demos mined from winning rollouts of
+/// seed-labeled runs, introspective rule synthesis from wins and failures, candidate
+/// validation, and SQLite checkpoint/resume through `assay.lm`'s run store.
+namespace assay.opt
+
+@derive(std.Json)
+struct SimbaCandidateSpec {
+    label: str
+    instruction: str
+    demos: Vec<assay.core.Demo>
+}
+
+@derive(std.Json)
+struct SimbaCheckpoint {
+    stage: str = ""
+    baseline_instruction: str = ""
+    rule_instruction: str = ""
+    winning_demos: Vec<assay.core.Demo> = Vec.new<assay.core.Demo>()
+    high_variance_batches: Vec<u64> = Vec.new<u64>()
+    batch_variances: Vec<f64> = Vec.new<f64>()
+    baseline_score: f64 = 0.0
+    best_score: f64 = 0.0
+    best_candidate: u64 = 0
+    candidates: Vec<SimbaCandidateSpec> = Vec.new<SimbaCandidateSpec>()
+    candidate_results: Vec<EvalReport> = Vec.new<EvalReport>()
+    next_candidate: u64 = 1
+    metric_calls: u64 = 0
+    cost_usd: f64 = 0.0
+}
+
+fn batch_variance(base_report: EvalReport, seed_report: EvalReport) -> f64 {
+    let n = std.num.min(base_report.results.len(), seed_report.results.len())
+    if n == 0 {
+        return 0.0
+    }
+    let sum = 0.0
+    for i in 0..n {
+        let diff = base_report.results[i].score - seed_report.results[i].score
+        sum += if diff < 0.0 { -diff } else { diff }
+    }
+    sum / n.to_f64()
+}
+
+fn rotate_demos(demos: Vec<assay.core.Demo>, start: u64, limit: u64) -> Vec<assay.core.Demo> {
+    let out = Vec.new<assay.core.Demo>()
+    if demos.len() == 0 || limit == 0 {
+        return out
+    }
+    let offset = start % demos.len()
+    let i: u64 = 0
+    while i < limit && i < demos.len() {
+        out.push(demos[(offset + i) % demos.len()].clone())
+        i += 1
+    }
+    out
+}
+
+fn build_simba_candidates(
+    baseline_instruction: str,
+    rule_instruction: str,
+    winning_demos: Vec<assay.core.Demo>,
+    max_demos: u64,
+    count: u64,
+    seed: u64,
+) -> Vec<SimbaCandidateSpec> {
+    let out = Vec.new<SimbaCandidateSpec>()
+    let kept = take_demos(winning_demos.clone(), max_demos)
+    let index: u64 = 0
+    while out.len() < count && index < count + 4 {
+        if index == 0 {
+            out.push(SimbaCandidateSpec {
+                label: "rule_synthesis",
+                instruction: rule_instruction.clone(),
+                demos: Vec.new<assay.core.Demo>(),
+            })
+        } else if index == 1 {
+            out.push(SimbaCandidateSpec {
+                label: "winning_demos",
+                instruction: baseline_instruction.clone(),
+                demos: kept.clone(),
+            })
+        } else if index == 2 {
+            out.push(SimbaCandidateSpec {
+                label: "rules_with_demos",
+                instruction: rule_instruction.clone(),
+                demos: kept.clone(),
+            })
+        } else {
+            let start = (seed + index) % std.num.max(1, winning_demos.len())
+            let keep_subset = std.num.max(1, std.num.min(max_demos, winning_demos.len()))
+            let subset = rotate_demos(winning_demos.clone(), start, keep_subset)
+            let instruction = if index % 2 == 0 { rule_instruction.clone() } else { baseline_instruction.clone() }
+            out.push(SimbaCandidateSpec {
+                label: "variant_${index + 1}",
+                instruction: instruction,
+                demos: subset,
+            })
+        }
+        index += 1
+    }
+    out
+}
+
+/// SIMBA optimizer: mines minibatches where a seed-labeled demo rollout disagrees with
+/// the baseline, keeps high-variance batches, turns passing seed-rollout outputs into
+/// demos, synthesizes rules from wins and failures, and validates candidates.
+pub fn simba(
+    spec: assay.core.ProgramSpec,
+    train: Vec<assay.core.Example>,
+    val: Vec<assay.core.Example>,
+    config: SimbaConfig,
+) -> OptimizeResult needs { assay.core.LmClient, assay.core.ToolRunner, Scorer, std.tasks.Tasks, std.sys.Fs } fails { OptError } {
+    let module_id = require_module(spec.clone())?
+    let baseline = assay.core.baseline_program(spec.clone())
+    let baseline_instruction = module_instruction(baseline.clone(), module_id.clone(), spec.modules[0].instruction.clone())
+    let optimizer = "simba"
+    let run_id = effective_run_id(spec.clone(), optimizer, config.run_id.clone())
+    let db = config.checkpoint_db.trim().clone()
+    let track = !db.is_empty()
+    let threshold = std.num.clamp(config.threshold, 0.0, 1.0)
+    let max_demos = std.num.max(1, config.max_demos)
+    let batch_size = std.num.max(1, config.minibatch_size)
+    let created_ms = now_ms()
+    let resumed = false
+    let trials = Vec.new<TrialResult>()
+    let cp = SimbaCheckpoint {
+        stage: "new",
+        baseline_instruction: baseline_instruction.clone(),
+        rule_instruction: "",
+        winning_demos: Vec.new<assay.core.Demo>(),
+        high_variance_batches: Vec.new<u64>(),
+        batch_variances: Vec.new<f64>(),
+        baseline_score: 0.0,
+        best_score: 0.0,
+        best_candidate: 0,
+        candidates: Vec.new<SimbaCandidateSpec>(),
+        candidate_results: Vec.new<EvalReport>(),
+        next_candidate: 1,
+        metric_calls: 0,
+        cost_usd: 0.0,
+    }
+
+    if track && config.resume {
+        match load_opt_run(db.clone(), run_id.clone())? {
+            .Some(record) => {
+                created_ms = record.created_ms
+                let parsed: Result<SimbaCheckpoint, std.json.Bad> = try std.json.decode<SimbaCheckpoint>(record.payload.clone())
+                match parsed {
+                    .Ok(loaded) => {
+                        cp.stage = loaded.stage.clone()
+                        cp.baseline_instruction = loaded.baseline_instruction.clone()
+                        cp.rule_instruction = loaded.rule_instruction.clone()
+                        cp.winning_demos = loaded.winning_demos.clone()
+                        cp.high_variance_batches = loaded.high_variance_batches.clone()
+                        cp.batch_variances = loaded.batch_variances.clone()
+                        cp.baseline_score = loaded.baseline_score
+                        cp.best_score = loaded.best_score
+                        cp.best_candidate = loaded.best_candidate
+                        cp.candidates = loaded.candidates.clone()
+                        cp.candidate_results = loaded.candidate_results.clone()
+                        cp.next_candidate = loaded.next_candidate
+                        cp.metric_calls = loaded.metric_calls
+                        cp.cost_usd = loaded.cost_usd
+                    },
+                    .Err(_) => fail OptError { message: "checkpoint payload for run '$run_id' is not a SIMBA checkpoint" },
+                }
+                let stored_trials = load_trial_results(db.clone(), run_id.clone())?
+                for trial in stored_trials {
+                    trials.push(trial.clone())
+                }
+                resumed = true
+            },
+            .None => {},
+        }
+    }
+
+    if !resumed {
+        let base_report = evaluate(spec.clone(), baseline.clone(), val.clone(), config.max_concurrency)
+        cp.baseline_score = base_report.summary.mean_score
+        cp.best_score = cp.baseline_score
+        cp.candidate_results.push(base_report.clone())
+        cp.metric_calls = base_report.summary.count
+        cp.cost_usd = base_report.summary.cost_usd
+        let baseline_trial = TrialResult {
+            trial_index: 0,
+            optimizer: optimizer.clone(),
+            label: "baseline",
+            score: cp.baseline_score,
+            generation: 0,
+            instruction: baseline_instruction.clone(),
+            demo_count: 0,
+            parent: Option.None,
+        }
+        trials.push(baseline_trial.clone())
+        if track {
+            save_trial_result(db.clone(), run_id.clone(), baseline_trial)?
+        }
+
+        let source = if train.len() > 0 { train.clone() } else { val.clone() }
+        let batches = Vec.new<Vec<u64>>()
+        if source.len() > 0 {
+            let batch_count = std.num.max(1, config.num_minibatches)
+            for b in 0..batch_count {
+                let order = shuffled_indices(source.len(), config.seed ^ b ^ 0x6a09e667f3bcc909)
+                let indices = Vec.new<u64>()
+                let take = std.num.min(batch_size, order.len())
+                for i in 0..take {
+                    indices.push(order[i])
+                }
+                if indices.len() > 0 {
+                    batches.push(indices)
+                }
+            }
+        }
+
+        let seed_demos = Vec.new<assay.core.Demo>()
+        let seed_count = std.num.min(max_demos, train.len())
+        for i in 0..seed_count {
+            seed_demos.push(expected_demo(train[i].clone(), 1.0))
+        }
+        let seed_demos = dedupe_demos(seed_demos)
+        let seed_program = program_candidate(baseline.clone(), module_id.clone(), baseline_instruction.clone(), seed_demos)
+
+        let base_reports = Vec.new<EvalReport>()
+        let seed_reports = Vec.new<EvalReport>()
+        for indices in batches.clone() {
+            let examples = pick_examples(source.clone(), indices.clone())
+            let base_report = evaluate(spec.clone(), baseline.clone(), examples.clone(), config.max_concurrency)
+            cp.metric_calls += base_report.summary.count
+            cp.cost_usd += base_report.summary.cost_usd
+            let seed_report = evaluate(spec.clone(), seed_program.clone(), examples, config.max_concurrency)
+            cp.metric_calls += seed_report.summary.count
+            cp.cost_usd += seed_report.summary.cost_usd
+            cp.batch_variances.push(batch_variance(base_report.clone(), seed_report.clone()))
+            base_reports.push(base_report.clone())
+            seed_reports.push(seed_report.clone())
+        }
+
+        let high = Vec.new<u64>()
+        for b in 0..cp.batch_variances.len() {
+            if cp.batch_variances[b] > 0.000001 {
+                high.push(b)
+            }
+        }
+        // Sort high-variance batch indices by descending variance.
+        for i in 1..high.len() {
+            let key = high[i]
+            let j = i
+            while j > 0 && cp.batch_variances[high[j - 1]] < cp.batch_variances[key] {
+                high[j] = high[j - 1]
+                j -= 1
+            }
+            high[j] = key
+        }
+        let keep_batches = std.num.max(1, std.num.max(1, config.num_minibatches) / 2)
+        for i in 0..high.len() {
+            if cp.high_variance_batches.len() >= keep_batches {
+                break
+            }
+            cp.high_variance_batches.push(high[i])
+        }
+
+        let wins_text = ""
+        let failures_text = ""
+        let win_lines: u64 = 0
+        let failure_lines: u64 = 0
+        let mined_demos = Vec.new<assay.core.Demo>()
+        for b in cp.high_variance_batches.clone() {
+            let examples = pick_examples(source.clone(), batches[b].clone())
+            let base_report = base_reports[b].clone()
+            let seed_report = seed_reports[b].clone()
+            for i in 0..examples.len() {
+                if i >= base_report.results.len() || i >= seed_report.results.len() {
+                    break
+                }
+                let example = examples[i].clone()
+                let base_result = base_report.results[i].clone()
+                let seed_result = seed_report.results[i].clone()
+                let base_ok = base_result.error.is_empty() && base_result.score >= threshold
+                let seed_ok = seed_result.error.is_empty() && seed_result.parse_ok && seed_result.score >= threshold
+                if !base_ok {
+                    if failure_lines < 4 {
+                        let line = describe_result(example.clone(), base_result.clone())
+                        if failures_text.is_empty() { failures_text = line } else { failures_text = "$failures_text\n$line" }
+                        failure_lines += 1
+                    }
+                    if seed_ok {
+                        if win_lines < 4 {
+                            let line = describe_result(example.clone(), seed_result.clone())
+                            if wins_text.is_empty() { wins_text = line } else { wins_text = "$wins_text\n$line" }
+                            win_lines += 1
+                        }
+                        if mined_demos.len() < max_demos && seed_result.outputs.len() > 0 {
+                            let rationale: Option<str> = if seed_result.trace.len() > 0 {
+                                Option.Some(seed_result.trace[seed_result.trace.len() - 1].raw.clone())
+                            } else {
+                                Option.None
+                            }
+                            mined_demos.push(assay.core.Demo {
+                                inputs: example.inputs.clone(),
+                                outputs: seed_result.outputs.clone(),
+                                rationale: rationale,
+                                score: seed_result.score,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        cp.winning_demos = take_demos(dedupe_demos(mined_demos), max_demos)
+        let synthesis = synthesize_instruction(spec.clone(), baseline_instruction.clone(), wins_text, failures_text)
+        cp.cost_usd += synthesis.cost_usd
+        cp.rule_instruction = synthesis.instruction.clone()
+        cp.candidates = build_simba_candidates(
+            baseline_instruction.clone(),
+            cp.rule_instruction.clone(),
+            cp.winning_demos.clone(),
+            max_demos,
+            config.num_candidates,
+            config.seed,
+        )
+        cp.next_candidate = 1
+        cp.stage = "candidates"
+        if track {
+            save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, cp.baseline_score, cp.best_score, std.json.encode(cp.clone()), created_ms)?
+        }
+    }
+
+    if config.num_candidates > cp.candidates.len() {
+        cp.candidates = build_simba_candidates(
+            cp.baseline_instruction.clone(),
+            cp.rule_instruction.clone(),
+            cp.winning_demos.clone(),
+            max_demos,
+            config.num_candidates,
+            config.seed,
+        )
+    }
+
+    let total_candidates = cp.candidates.len()
+    let start = cp.next_candidate
+    for candidate_index in start..(total_candidates + 1) {
+        let candidate_spec = cp.candidates[candidate_index - 1].clone()
+        let program = program_candidate(baseline.clone(), module_id.clone(), candidate_spec.instruction.clone(), candidate_spec.demos.clone())
+        let report = evaluate(spec.clone(), program.clone(), val.clone(), config.max_concurrency)
+        cp.candidate_results.push(report.clone())
+        cp.metric_calls += report.summary.count
+        cp.cost_usd += report.summary.cost_usd
+        let score = report.summary.mean_score
+        if score > cp.best_score {
+            cp.best_score = score
+            cp.best_candidate = candidate_index
+        }
+        let trial = TrialResult {
+            trial_index: candidate_index,
+            optimizer: optimizer.clone(),
+            label: candidate_spec.label.clone(),
+            score: score,
+            generation: 1,
+            instruction: candidate_spec.instruction.clone(),
+            demo_count: candidate_spec.demos.len(),
+            parent: Option.None,
+        }
+        trials.push(trial.clone())
+        cp.next_candidate = candidate_index + 1
+        cp.stage = "candidates"
+        if track {
+            save_trial_result(db.clone(), run_id.clone(), trial)?
+            save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, cp.baseline_score, cp.best_score, std.json.encode(cp.clone()), created_ms)?
+        }
+    }
+    cp.stage = "done"
+    if track {
+        save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, cp.baseline_score, cp.best_score, std.json.encode(cp.clone()), created_ms)?
+    }
+
+    let best_program = if cp.best_candidate >= 1 && cp.best_candidate <= cp.candidates.len() {
+        let best_spec = cp.candidates[cp.best_candidate - 1].clone()
+        program_candidate(baseline.clone(), module_id.clone(), best_spec.instruction.clone(), best_spec.demos.clone())
+    } else {
+        baseline.clone()
+    }
+    let best_index = if cp.best_candidate < cp.candidate_results.len() { cp.best_candidate } else { 0 }
+    let validation = if cp.candidate_results.len() > 0 {
+        cp.candidate_results[best_index].clone()
+    } else {
+        EvalReport { summary: summarize(Vec.new<ExampleResult>()), results: Vec.new<ExampleResult>() }
+    }
+    let history = Vec.new<f64>()
+    let lineage = Vec.new<LineageEntry>()
+    lineage.push(LineageEntry {
+        candidate_id: 0,
+        parent_id: Option.None,
+        generation: 0,
+        mutation: "baseline",
+        score: cp.baseline_score,
+        minibatch_score: 0.0,
+        instruction: baseline_instruction.clone(),
+        demo_count: 0,
+    })
+    for i in 0..cp.candidate_results.len() {
+        let mean = cp.candidate_results[i].summary.mean_score
+        history.push(mean)
+        if i > 0 && i <= cp.candidates.len() {
+            let candidate = cp.candidates[i - 1].clone()
+            lineage.push(LineageEntry {
+                candidate_id: i,
+                parent_id: Option.Some(0),
+                generation: 1,
+                mutation: candidate.label.clone(),
+                score: mean,
+                minibatch_score: 0.0,
+                instruction: candidate.instruction.clone(),
+                demo_count: candidate.demos.len(),
+            })
+        }
+    }
+    let program = finalize_program(best_program, optimizer, cp.baseline_score, cp.best_score, history)
+    OptimizeResult {
+        program: program,
+        baseline_score: cp.baseline_score,
+        best_score: cp.best_score,
+        validation: validation,
+        trials: trials,
+        lineage: lineage,
+        metric_calls: cp.metric_calls,
+        generations: if cp.candidates.len() > 0 { 1 } else { 0 },
+        cost_usd: cp.cost_usd,
+        resumed: resumed,
+    }
+}

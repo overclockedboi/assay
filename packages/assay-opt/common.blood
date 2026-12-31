@@ -1,0 +1,502 @@
+/// Shared optimizer helpers: seeded randomness, demo building, reflection prompts,
+/// candidate programs, and SQLite checkpoint access through `assay.lm`'s store.
+namespace assay.opt
+
+/// Advance a deterministic xorshift64 generator and return `(next_state, value)`.
+pub fn next_rand(state: u64) -> (u64, u64) {
+    let x = if state == 0 { 0x9e3779b97f4a7c15 } else { state }
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 7)
+    let c = b ^ (b << 17)
+    (c, c ^ (c >> 32))
+}
+
+/// Return `(next_state, value)` with `value` in `0..n` (or 0 when `n == 0`).
+pub fn rng_below(state: u64, n: u64) -> (u64, u64) {
+    let (next, value) = next_rand(state)
+    if n == 0 {
+        (next, 0)
+    } else {
+        (next, value % n)
+    }
+}
+
+fn shuffled_indices(count: u64, seed: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..count {
+        out.push(i)
+    }
+    let state = seed ^ 0x9e3779b97f4a7c15
+    let i = count
+    while i > 1 {
+        i -= 1
+        let (next, j) = rng_below(state, i + 1)
+        state = next
+        let tmp = out[i]
+        out[i] = out[j]
+        out[j] = tmp
+    }
+    out
+}
+
+fn require_module(spec: assay.core.ProgramSpec) -> str fails { OptError } {
+    if spec.modules.len() == 0 {
+        fail OptError { message: "optimizer needs a program with at least one module" }
+    }
+    spec.modules[0].id.clone()
+}
+
+fn module_instruction(program: assay.core.CompiledProgram, module_id: str, fallback: str) -> str {
+    match assay.core.find_module_state(program, module_id) {
+        .Some(state) => if state.instruction.is_empty() { fallback.clone() } else { state.instruction.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+fn program_candidate(
+    program: assay.core.CompiledProgram,
+    module_id: str,
+    instruction: str,
+    demos: Vec<assay.core.Demo>,
+) -> assay.core.CompiledProgram {
+    let existing = assay.core.find_module_state(program.clone(), module_id.clone())
+    let signature: Option<assay.core.Signature> = match existing {
+        .Some(state) => state.signature.clone(),
+        .None => Option.None,
+    }
+    let state = assay.core.ModuleState {
+        module_id: module_id.clone(),
+        instruction: instruction.clone(),
+        demos: demos.clone(),
+        signature: signature,
+    }
+    assay.core.replace_module_state(program, state)
+}
+
+fn finalize_program(
+    program: assay.core.CompiledProgram,
+    optimizer: str,
+    baseline_score: f64,
+    best_score: f64,
+    history: Vec<f64>,
+) -> assay.core.CompiledProgram {
+    assay.core.CompiledProgram {
+        name: program.name.clone(),
+        adapter: program.adapter.clone(),
+        modules: program.modules.clone(),
+        optimizer: optimizer.clone(),
+        baseline_score: baseline_score,
+        best_score: best_score,
+        history: history.clone(),
+    }
+}
+
+fn expected_demo(example: assay.core.Example, score: f64) -> assay.core.Demo {
+    assay.core.Demo {
+        inputs: example.inputs.clone(),
+        outputs: example.expected.clone(),
+        rationale: Option.None,
+        score: score,
+    }
+}
+
+fn demo_key(demo: assay.core.Demo) -> str {
+    std.json.encode(demo.inputs.clone())
+}
+
+fn dedupe_demos(demos: Vec<assay.core.Demo>) -> Vec<assay.core.Demo> {
+    let seen = Map.new<str, bool>()
+    let out = Vec.new<assay.core.Demo>()
+    for demo in demos {
+        let key = demo_key(demo.clone())
+        if !seen.contains(key.clone()) {
+            seen.insert(key, true)
+            out.push(demo.clone())
+        }
+    }
+    out
+}
+
+fn take_demos(demos: Vec<assay.core.Demo>, limit: u64) -> Vec<assay.core.Demo> {
+    let out = Vec.new<assay.core.Demo>()
+    for demo in demos {
+        if out.len() >= limit {
+            break
+        }
+        out.push(demo.clone())
+    }
+    out
+}
+
+fn find_example(examples: Vec<assay.core.Example>, id: str) -> Option<assay.core.Example> {
+    for example in examples {
+        if example.id == id {
+            return Option.Some(example.clone())
+        }
+    }
+    Option.None
+}
+
+fn describe_result(example: assay.core.Example, result: ExampleResult) -> str {
+    let inputs = std.json.encode(example.inputs.clone())
+    let expected = std.json.encode(example.expected.clone())
+    let got = std.json.encode(result.outputs.clone())
+    let feedback = if result.feedback.is_empty() { result.error.clone() } else { result.feedback.clone() }
+    "- input: $inputs | expected: $expected | got: $got | score: ${result.score} | feedback: $feedback"
+}
+
+fn failed_summary(
+    results: Vec<ExampleResult>,
+    examples: Vec<assay.core.Example>,
+    threshold: f64,
+    limit: u64,
+) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for result in results {
+        if taken >= limit {
+            break
+        }
+        if !result.error.is_empty() || result.score < threshold {
+            match find_example(examples.clone(), result.example_id.clone()) {
+                .Some(example) => {
+                    let line = describe_result(example, result)
+                    if out.is_empty() { out = line } else { out = "$out\n$line" }
+                    taken += 1
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+fn wins_summary(
+    results: Vec<ExampleResult>,
+    examples: Vec<assay.core.Example>,
+    threshold: f64,
+    limit: u64,
+) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for result in results {
+        if taken >= limit {
+            break
+        }
+        if result.error.is_empty() && result.score >= threshold {
+            match find_example(examples.clone(), result.example_id.clone()) {
+                .Some(example) => {
+                    let line = describe_result(example, result)
+                    if out.is_empty() { out = line } else { out = "$out\n$line" }
+                    taken += 1
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+fn reflection_config(spec: assay.core.ProgramSpec) -> assay.core.LmConfig {
+    match spec.reflection_lm {
+        .Some(lm) => lm.clone(),
+        .None => spec.lm.clone(),
+    }
+}
+
+fn request_text(lm: assay.core.LmConfig, system: str, user: str) -> Result<assay.core.LmResponse, assay.core.LmError> needs { assay.core.LmClient } {
+    let msgs = Vec.new<assay.core.Message>()
+    msgs.push(assay.core.Message { role: "system", content: system.clone() })
+    msgs.push(assay.core.Message { role: "user", content: user.clone() })
+    let req = assay.core.LmRequest {
+        provider: lm.provider.clone(),
+        model: lm.model.clone(),
+        messages: msgs,
+        temperature: lm.temperature,
+        max_tokens: 512,
+        seed: Option.None,
+    }
+    try assay.core.LmClient.complete(req)
+}
+
+fn clean_instruction(text: str) -> str {
+    assay.core.strip_fences(text.clone()).trim().clone()
+}
+
+fn fallback_mutation(current: str, feedback: str) -> str {
+    if feedback.trim().is_empty() {
+        "$current\n\nCheck the output fields carefully and follow the input."
+    } else {
+        "$current\n\nCorrection note: $feedback"
+    }
+}
+
+struct ReflectionOutcome {
+    instruction: str
+    mutation: str
+    cost_usd: f64
+}
+
+fn rewrite_instruction(
+    spec: assay.core.ProgramSpec,
+    current: str,
+    failures: str,
+    tactic: str,
+) -> ReflectionOutcome needs { assay.core.LmClient } {
+    let lm = reflection_config(spec)
+    let system = "Rewrite the instruction to fix the failed examples. Reply with only the new instruction text."
+    let guidance = if tactic.trim().is_empty() {
+        "Keep the instruction short and concrete."
+    } else {
+        tactic.clone()
+    }
+    let user = "Current instruction:\n$current\n\nFailed trajectories:\n$failures\n\nGuidance: $guidance\n\nReturn the improved instruction as plain text."
+    let res: Result<assay.core.LmResponse, assay.core.LmError> = request_text(lm, system, user)
+    match res {
+        .Ok(resp) => {
+            let candidate = clean_instruction(resp.text.clone())
+            if candidate.is_empty() || candidate == current {
+                ReflectionOutcome {
+                    instruction: fallback_mutation(current, failures),
+                    mutation: "feedback_fallback",
+                    cost_usd: resp.usage.cost_usd,
+                }
+            } else {
+                ReflectionOutcome {
+                    instruction: candidate,
+                    mutation: "reflection",
+                    cost_usd: resp.usage.cost_usd,
+                }
+            }
+        },
+        .Err(err) => {
+            let _ = err
+            ReflectionOutcome {
+                instruction: fallback_mutation(current, failures),
+                mutation: "feedback_fallback",
+                cost_usd: 0.0,
+            }
+        },
+    }
+}
+
+struct ProposalOutcome {
+    instruction: str
+    cost_usd: f64
+}
+
+fn propose_instruction(
+    spec: assay.core.ProgramSpec,
+    base_instruction: str,
+    tactic: str,
+    demo_hint: str,
+) -> ProposalOutcome needs { assay.core.LmClient } {
+    let lm = reflection_config(spec)
+    let system = "Propose a new instruction for this task. Reply with only the new instruction text."
+    let hint = if demo_hint.trim().is_empty() { "(none)" } else { demo_hint.clone() }
+    let user = "Current instruction:\n$base_instruction\n\nTask examples:\n$hint\n\nTactic: $tactic\n\nReturn one improved instruction as plain text."
+    let res: Result<assay.core.LmResponse, assay.core.LmError> = request_text(lm, system, user)
+    match res {
+        .Ok(resp) => {
+            let candidate = clean_instruction(resp.text.clone())
+            let usable = if candidate.is_empty() || candidate == base_instruction {
+                if tactic.trim().is_empty() {
+                    "$base_instruction Follow the examples closely."
+                } else {
+                    "$base_instruction $tactic"
+                }
+            } else {
+                candidate
+            }
+            ProposalOutcome { instruction: usable, cost_usd: resp.usage.cost_usd }
+        },
+        .Err(err) => {
+            let _ = err
+            ProposalOutcome {
+                instruction: if tactic.trim().is_empty() { "$base_instruction Follow the examples closely." } else { "$base_instruction $tactic" },
+                cost_usd: 0.0,
+            }
+        },
+    }
+}
+
+struct SynthesisOutcome {
+    instruction: str
+    cost_usd: f64
+}
+
+fn synthesize_instruction(
+    spec: assay.core.ProgramSpec,
+    base_instruction: str,
+    wins: str,
+    failures: str,
+) -> SynthesisOutcome needs { assay.core.LmClient } {
+    let lm = reflection_config(spec)
+    let system = "Synthesize rules from the wins and failures to improve the instruction. Reply with only the new instruction text."
+    let user = "Current instruction:\n$base_instruction\n\nWins:\n$wins\n\nFailures:\n$failures\n\nReturn the improved instruction as plain text."
+    let res: Result<assay.core.LmResponse, assay.core.LmError> = request_text(lm, system, user)
+    match res {
+        .Ok(resp) => {
+            let candidate = clean_instruction(resp.text.clone())
+            if candidate.is_empty() || candidate == base_instruction {
+                SynthesisOutcome {
+                    instruction: fallback_mutation(base_instruction, failures),
+                    cost_usd: resp.usage.cost_usd,
+                }
+            } else {
+                SynthesisOutcome { instruction: candidate, cost_usd: resp.usage.cost_usd }
+            }
+        },
+        .Err(err) => {
+            let _ = err
+            SynthesisOutcome {
+                instruction: fallback_mutation(base_instruction, failures),
+                cost_usd: 0.0,
+            }
+        },
+    }
+}
+
+struct TeacherRollout {
+    labeled: Vec<assay.core.Demo>
+    verified: Vec<assay.core.Demo>
+    combined: Vec<assay.core.Demo>
+    report: EvalReport
+}
+
+fn teacher_rollout(
+    spec: assay.core.ProgramSpec,
+    baseline: assay.core.CompiledProgram,
+    module_id: str,
+    baseline_instruction: str,
+    train: Vec<assay.core.Example>,
+    max_labeled: u64,
+    max_bootstrapped: u64,
+    threshold: f64,
+    max_concurrency: u64,
+) -> TeacherRollout needs { assay.core.LmClient, assay.core.ToolRunner, Scorer, std.tasks.Tasks } {
+    let labeled = Vec.new<assay.core.Demo>()
+    let take_labeled = std.num.min(max_labeled, train.len())
+    for i in 0..take_labeled {
+        labeled.push(expected_demo(train[i].clone(), 1.0))
+    }
+    let teacher_program = program_candidate(baseline, module_id, baseline_instruction, labeled.clone())
+    let report = evaluate(spec, teacher_program, train.clone(), max_concurrency)
+    let verified = Vec.new<assay.core.Demo>()
+    for i in 0..report.results.len() {
+        if verified.len() >= max_bootstrapped {
+            break
+        }
+        let result = report.results[i].clone()
+        if result.error.is_empty() && result.parse_ok && result.score >= threshold && result.outputs.len() > 0 {
+            let rationale: Option<str> = if result.trace.len() > 0 {
+                Option.Some(result.trace[result.trace.len() - 1].raw.clone())
+            } else {
+                Option.None
+            }
+            verified.push(assay.core.Demo {
+                inputs: train[i].inputs.clone(),
+                outputs: result.outputs.clone(),
+                rationale: rationale,
+                score: result.score,
+            })
+        }
+    }
+    let merged = Vec.new<assay.core.Demo>()
+    for demo in verified.clone() {
+        merged.push(demo.clone())
+    }
+    for demo in labeled.clone() {
+        merged.push(demo.clone())
+    }
+    let combined = dedupe_demos(merged)
+    TeacherRollout { labeled: labeled, verified: verified, combined: combined, report: report }
+}
+
+// ---- Checkpoint helpers through assay.lm's SQLite run store ----
+
+fn now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000
+}
+
+fn effective_run_id(spec: assay.core.ProgramSpec, optimizer: str, configured: str) -> str {
+    if configured.trim().is_empty() {
+        "${spec.name.trim()}:$optimizer"
+    } else {
+        configured.trim().clone()
+    }
+}
+
+fn load_opt_run(db: str, run_id: str) -> Option<assay.lm.RunRecord> needs { std.sys.Fs } fails { OptError } {
+    let res: Result<Option<assay.lm.RunRecord>, assay.lm.StoreError> = try assay.lm.load_run(db, run_id)
+    match res {
+        .Ok(found) => found,
+        .Err(err) => fail OptError { message: "load checkpoint: ${err.message}" },
+    }
+}
+
+fn save_opt_run(
+    db: str,
+    run_id: str,
+    spec: assay.core.ProgramSpec,
+    optimizer: str,
+    baseline_score: f64,
+    best_score: f64,
+    payload: str,
+    created_ms: u64,
+) needs { std.sys.Fs } fails { OptError } {
+    let record = assay.lm.RunRecord {
+        run_id: run_id.clone(),
+        program: spec.name.clone(),
+        optimizer: optimizer.clone(),
+        baseline_score: baseline_score,
+        best_score: best_score,
+        payload: payload.clone(),
+        created_ms: created_ms,
+        updated_ms: now_ms(),
+    }
+    let outcome: Result<bool, assay.lm.StoreError> = try {
+        assay.lm.save_run(db, record)?
+        true
+    }
+    match outcome {
+        .Ok(_) => {},
+        .Err(err) => fail OptError { message: "save checkpoint: ${err.message}" },
+    }
+}
+
+fn save_trial_result(db: str, run_id: str, trial: TrialResult) needs { std.sys.Fs } fails { OptError } {
+    let payload = std.json.encode(trial.clone())
+    let record = assay.lm.TrialRecord {
+        run_id: run_id.clone(),
+        trial_index: trial.trial_index,
+        score: trial.score,
+        payload: payload,
+    }
+    let outcome: Result<bool, assay.lm.StoreError> = try {
+        assay.lm.save_trial(db, record)?
+        true
+    }
+    match outcome {
+        .Ok(_) => {},
+        .Err(err) => fail OptError { message: "save trial: ${err.message}" },
+    }
+}
+
+fn load_trial_results(db: str, run_id: str) -> Vec<TrialResult> needs { std.sys.Fs } fails { OptError } {
+    let res: Result<Vec<assay.lm.TrialRecord>, assay.lm.StoreError> = try assay.lm.load_trials(db, run_id)
+    match res {
+        .Ok(records) => {
+            let out = Vec.new<TrialResult>()
+            for record in records {
+                let parsed: Result<TrialResult, std.json.Bad> = try std.json.decode<TrialResult>(record.payload.clone())
+                match parsed {
+                    .Ok(trial) => out.push(trial),
+                    .Err(_) => fail OptError { message: "trial ${record.trial_index} has an invalid payload" },
+                }
+            }
+            out
+        },
+        .Err(err) => fail OptError { message: "load trials: ${err.message}" },
+    }
+}

@@ -10,7 +10,8 @@ may change without notice.
 - `assay.core` package (`packages/assay-core`, namespace `assay.core`, `caps: []`):
   - Core types for signatures, fields, examples, demos, messages, usage, traces, predictions,
     compiled module state, program specs, tools, and metric results.
-  - `LmClient` and `ToolRunner` effect services with deterministic test layers.
+  - `LmClient` and `ToolRunner` effect services with deterministic test layers; both are
+    `shareable` services so bounded parallel workers can call them.
   - XML (default), Chat marker (`[[ ## field ## ]]`), and JSON adapters with tolerant parsing
     and structured `ParseError` feedback.
   - `Predict`, `ChainOfThought`, basic `ReAct` loop, and sequential pipelines with upstream
@@ -47,6 +48,33 @@ may change without notice.
   - 12 offline tests covering codecs, cache keys, backoff, pricing, limiter, SQLite stores,
     live layer through `http.Client.Stub` (cache reuse, auth failure, 429 retry exhaustion,
     config sampling defaults), and environment key lookup.
+- `assay.opt` package (`packages/assay-opt`, namespace `assay.opt`, deps `assay.core`,
+  `assay.metrics`, `assay.lm`; caps are the union of its dependencies' capabilities):
+  - Bounded-concurrency evaluator (`evaluate`, `evaluate_with_progress`, `summarize`,
+    `percentile_ms`, `worker_count`) over `std.tasks.for_n_bounded` with 1-64 workers, progress
+    callbacks on the caller thread, input-order results, zero-score capture of LM/scorer
+    failures, and summary stats for mean score, pass rate, latency p50/p95/p99, cache hit rate,
+    tokens, USD cost, and errors.
+  - `Scorer` shareable service with `Scorer.Metric` (pure metrics and `llm_judge`) and
+    `Scorer.MetricExec` (adds `std.sys.Process` for `exec`).
+  - `bootstrap_few_shot` and `bootstrap_random_search` with teacher rollouts, trace-verified
+    demos, seeded validation candidate subsets, trials, lineage, and run/trial persistence.
+  - `mipro_v2` with grounded instruction proposals, bootstrapped and seeded demo sets,
+    categorical TPE over instruction and demo choices, minibatch trials, full-validation
+    checkpoints, and resume.
+  - `gepa` with a store-persisted per-example Pareto frontier, frontier parent sampling,
+    minibatch failure reflection, deterministic mutation fallback, lineage, budgets
+    (`max_metric_calls`, `max_usd`, `max_generations`), and resume.
+  - `simba` with seeded minibatch variance mining against seed-demo rollouts, winning-rollout
+    demos, introspective rule synthesis, candidate validation, and resume.
+  - SQLite checkpoint/resume through `assay.lm`'s `runs`, `trials`, and `pareto_entries`
+    tables; `checkpoint_db: ""` disables persistence.
+  - 13 offline deterministic tests using a scripted LM, `TicketScorer`, `MemFs`, and
+    `PoolTasks`; each optimizer improves the synthetic ticket task from 0.5 to 1.0 with fixed
+    seeds. Tests cover evaluator summaries/progress/bounded concurrency, LM/scorer failure
+    capture, `Scorer.Metric` (`llm_judge`) and `Scorer.MetricExec` (`exec`), BootstrapFewShot/
+    BootstrapRS resume and corrupt-checkpoint rejection, MIPROv2 resume, GEPA
+    frontier/lineage/budgets and resume, and SIMBA winning demos/synthesis/resume.
 - Workspace dependencies locked for `http`, `bsqlite`, `html`, `schedule`, `tls`, and `tls.io`,
   with transitive grants in `workspace.blood`.
 - Open-source project files: README, roadmap, contributing guide, code of conduct, security
@@ -55,7 +83,11 @@ may change without notice.
 
 ### Not yet available
 
-- Optimizers, parallel evaluator, CLI, TUI, C ABI, Python wrapper, benchmarks, examples, and
-  `SKILL.md`. See [PLAN.md](PLAN.md).
-- Live-provider integration tests (all LM tests use offline stubs and unit inputs), numeric
-  `Retry-After` only, and optimizer resume wiring.
+- CLI, TUI, C ABI, Python wrapper, benchmarks, examples, and `SKILL.md`. See [PLAN.md](PLAN.md).
+- Live-provider integration tests (all LM and optimizer tests use offline stubs, scripted LMs,
+  and unit inputs), and live optimizer quality measurements.
+- Optimizer coverage is single-module only; GEPA's `max_usd` is checked between calls rather
+  than reserved before the run (baseline, reflection, or candidate evaluation can cross it),
+  checkpoint/trial/Pareto writes are separate SQL statements rather than one transaction, and
+  reflection/proposal helpers have deterministic fallbacks.
+- Numeric `Retry-After` only; Blood TLS is pre-alpha and unaudited.

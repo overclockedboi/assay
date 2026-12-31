@@ -8,10 +8,10 @@ Assay is an early-stage project. Its goal is a small native binary and Blood lib
 define declarative LLM programs, run parallel evaluations with caching, optimize prompts with
 GEPA, MIPROv2, SIMBA, and BootstrapFewShot, and exchange compiled prompt state with Python DSPy.
 
-> **Status: early development.** `assay.core`, `assay.metrics`, and `assay.lm` exist today. There
-> is no optimizer package, CLI, FFI library, Python wrapper, or benchmark yet. LM providers and the
-> SQLite cache/run store are implemented and tested offline against an HTTP stub; CI makes no live
-> provider calls.
+> **Status: early development.** `assay.core`, `assay.metrics`, `assay.lm`, and `assay.opt`
+> exist today. There is no CLI, FFI library, Python wrapper, or benchmark yet. LM providers and the
+> SQLite cache/run store are implemented and tested offline against an HTTP stub; evaluator and
+> optimizer tests use a deterministic scripted LM. CI makes no live provider calls.
 
 ## What works now
 
@@ -20,8 +20,9 @@ GEPA, MIPROv2, SIMBA, and BootstrapFewShot, and exchange compiled prompt state w
 - **Data model**: `FieldType`, `FieldSpec`, `Signature`, `Example`, `Demo`, `Message`, `Usage`,
   `LmRequest` / `LmResponse`, `LmError`, `StepTrace`, `Prediction`, `ModuleState`,
   `CompiledProgram`, `ProgramSpec`, `ModuleSpec`, `ToolSpec`, `MetricResult`.
-- **Effects**: `LmClient` and `ToolRunner` services. Tests inject a deterministic layer, so
-  core tests need no network and use no API keys.
+- **Effects**: `LmClient` and `ToolRunner` are `shareable` services so bounded parallel workers
+  can call them. Tests inject a deterministic layer, so core tests need no network and use no API
+  keys.
 - **Adapters**:
   - `XMLAdapter` (default) with `<field>...</field>` tags, field descriptions, enum hints,
     markdown-fence stripping, out-of-order parsing, case-insensitive enum matching, and
@@ -87,18 +88,107 @@ GEPA, MIPROv2, SIMBA, and BootstrapFewShot, and exchange compiled prompt state w
 > **TLS warning:** HTTPS requests use Blood's `pkg/tls` stack through `pkg/http`. Blood's TLS and
 > cryptography packages are early pre-alpha and unaudited. Do not use them in production.
 
+### `packages/assay-opt` (namespace `assay.opt`, deps `assay.core`, `assay.metrics`, `assay.lm`)
+
+The package declares the union of its workspace dependencies' capabilities
+(`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`) because Blood requires
+a package to declare the capabilities of its dependencies; `assay.metrics` needs `.Process` and
+`assay.lm` declares all eight. The evaluator itself needs only `std.tasks`, the LM and tool
+services, and a `Scorer`.
+
+- **Bounded-concurrency evaluator** (`evaluator.blood`): `evaluate(spec, program, examples,
+  max_concurrency)` and `evaluate_with_progress(..., on_progress)` run
+  `std.tasks.for_n_bounded` with `worker_count(max_concurrency, examples.len())` (1 to 64
+  workers, never more than the example count). LM and scorer failures become zero-score
+  `ExampleResult` entries with `error` text instead of aborting the run; results keep input
+  order. `summarize` / `EvalSummary` report mean score, pass rate, nearest-rank latency
+  p50/p95/p99, cache hit rate (cached prompt tokens / prompt tokens, clamped to 1.0),
+  prompt/completion/cached tokens, USD cost, and errors. `evaluate_with_progress` runs examples
+  in worker-sized batches and calls the callback on the caller thread after each result with
+  `(completed, total, mean_score_so_far)`.
+- **Scoring effect**: `Scorer` is a `shareable` service. `Scorer.Metric(cfg, judge)` covers pure
+  metrics and `llm_judge` through `assay.metrics`; `Scorer.MetricExec(cfg, judge)` additionally
+  needs `std.sys.Process` for `exec` metrics.
+- **Optimizers** (`bootstrap.blood`, `mipro.blood`, `gepa.blood`, `simba.blood`): each takes a
+  `ProgramSpec`, examples, and a config struct; every optimizer optimizes the **first module**
+  of a multi-module program and returns `OptimizeResult` (`program`, baseline/best scores,
+  final validation report, trials, lineage, metric calls, generations, cost, resumed flag).
+  - `bootstrap_few_shot`: teacher rollout with labeled seed demos, trace-verified demos, and
+    seeded candidate demo subsets over validation.
+  - `bootstrap_random_search`: teacher-verified plus labeled demos, then seeded random demo
+    subsets over validation (BootstrapRS).
+  - `mipro_v2`: grounded instruction proposals with deterministic dedupe,
+    bootstrapped/labeled and seeded demo sets, categorical TPE over instruction and demo-set
+    choices (median good/bad split with smoothed good/bad weights), minibatch trials, and
+    full-validation checkpoints on the checkpoint interval, final trial, first trial, or a new
+    best minibatch. MIPROv2 trial and lineage `score` fields are minibatch scores;
+    `best_score` and `validation` come from full validation, and `program.history` records
+    the baseline, full-validation checkpoints, and the final validation score.
+  - `gepa`: per-example Pareto frontier persisted in `pareto_entries`; parent sampling from the
+    frontier owner of a seeded validation example; reflection on a failed-result minibatch;
+    instruction mutation with a deterministic correction fallback; lineage with parent ids;
+    budgets `max_metric_calls`, `max_usd`, and `max_generations`. `max_metric_calls` counts
+    every evaluated example including baseline and final validation. `max_usd` is checked
+    between calls, not reserved up front: baseline validation runs before the first check,
+    reflection can cross the limit before the loop stops, and a candidate evaluation can
+    cross it after the pre-evaluation check, so spend can exceed `max_usd` by baseline or one
+    call's cost. Baseline evaluation is clamped to the metric-call budget when the budget is
+    smaller than validation.
+  - `simba`: seeded minibatches from train (or validation when train is empty), baseline versus
+    seed-labeled-demo rollouts, mean absolute per-example score difference as batch variance,
+    top-half high-variance batches, demos from passing seed rollouts where the baseline
+    failed, rule synthesis from wins and failures, and candidates for rules only, winning
+    demos, rules plus demos, and seeded demo variants.
+- **Checkpoint/resume**: set `checkpoint_db` to a SQLite path, set `run_id` to a run name, and
+  set `resume = true` to continue a run. Runs, trial results, and GEPA's Pareto frontier use
+  `assay.lm`'s `runs`, `trials`, and `pareto_entries` tables (`payload` columns hold JSON
+  checkpoints or `TrialResult` JSON). With `checkpoint_db: ""` no store is opened. MIPROv2 and
+  GEPA skip already evaluated trials/generations; SIMBA restores mined state and extends its
+  candidate list to `num_candidates`; BootstrapFewShot and BootstrapRS reload the saved
+  program and trial history and rerun rollouts for remaining configured candidates, and reject
+  a corrupt saved program payload. Checkpoint payloads include per-candidate results (including
+  traces), so large runs produce large rows. Run, trial, and Pareto writes are separate SQL
+  statements rather than one transaction, so a crash between them can leave a trial row newer
+  than its run checkpoint.
+- **Thirteen offline tests** (`opt_tests.blood`) cover summary percentiles/cache hit rate/errors,
+  progress callbacks, `Scorer.Metric` with `llm_judge`, `Scorer.MetricExec` with `exec`, LM and
+  scorer error capture, bounded concurrency (`max_active` never exceeds the worker cap), both
+  bootstrap optimizers with persistence and resume, corrupt-checkpoint rejection, MIPROv2 with
+  resume, GEPA frontier/lineage/resume and all three budgets (including post-reflection USD
+  stopping), and SIMBA winning demos/synthesis/resume. The synthetic ticket-classification
+  task uses a fixed-seed `ScriptedLm`, `TicketScorer`, `std.sys.MemFs`, and `PoolTasks`; every
+  optimizer improves validation from 0.5 to 1.0. These tests prove the wiring and search loops
+  offline, not live-model quality.
+
+Known limits of `assay-opt`:
+
+- Only the first module is optimized; multi-module prompts share no joint search yet.
+- Reflection, proposal, and rule-synthesis helpers fall back to appending deterministic
+  correction/tactic text when the reflection LM fails or returns an unchanged instruction.
+- MIPROv2's TPE is a small categorical implementation: median good/bad split, smoothed
+  good/bad ratios, one weighted sample per dimension, then a random untried pair when needed.
+- GEPA reflects on failed results but evaluates every candidate on full validation;
+  `minibatch_size` limits the reflected failure set, not evaluation cost. `max_usd` is not a
+  hard pre-flight reservation: baseline, reflection, and candidate evaluation can each cross
+  the limit before the next check (see above).
+- SIMBA's "high variance" is mean absolute score difference between baseline and seed-demo
+  rollouts on each mined batch; it keeps the top half sorted by variance.
+- Optimizers have not been run against live providers in CI, and progress callbacks are not
+  invoked from worker threads.
+
 ## Not built yet
 
 | Component | Status |
 |---|---|
-| `packages/assay-opt` (parallel evaluator, BootstrapFewShot, BootstrapRS, MIPROv2, GEPA, SIMBA) | Planned |
 | `packages/assay-cli` (`init`, `run`, `eval`, `optimize`, `diff`, `export-dspy`, `cache`) | Planned |
 | `packages/assay-ffi` and `python/assay_opt` ctypes bridge | Planned |
 | `benchmarks/`, `examples/`, `SKILL.md` | Planned |
 
 See [PLAN.md](PLAN.md) for the full roadmap and design notes. Known limits of the current code
-are listed there too: LM provider codecs are tested offline, numeric `Retry-After` only, and the
-SQLite checkpoints are not yet used by an optimizer.
+are listed there too: LM provider codecs and optimizers are tested offline, numeric
+`Retry-After` only, optimizers target the first module only, GEPA's `max_usd` is checked
+between calls rather than reserved up front, and checkpoint/trial/Pareto writes are not one
+transaction.
 
 ## Requirements
 
@@ -126,9 +216,9 @@ blood test
 ```
 
 Expected result: `blood check` is clean, `blood lint` exits 0 (only advice-level findings such
-as `needless_clone` remain), and all 30 tests pass: 10 in `assay.core`, 8 in `assay.metrics`,
-and 12 in `assay.lm`. No network, API keys, or external processes beyond the offline shell
-commands in the exec metric test are needed.
+as `needless_clone` remain), and all 43 tests pass: 10 in `assay.core`, 8 in `assay.metrics`,
+12 in `assay.lm`, and 13 in `assay.opt`. No network, API keys, or external processes beyond the
+offline shell commands in the exec metric test are needed.
 
 ## Repository layout
 
@@ -151,13 +241,23 @@ assay/
 │   │   ├── package.blood    # name: assay.metrics, caps: [.Process]
 │   │   ├── metrics.blood    # Pure metrics, LLM judge, exec metric
 │   │   └── metrics_tests.blood # 8 offline tests
-│   └── assay-lm/
-│       ├── package.blood    # name: assay.lm, deps: http, bsqlite
-│       ├── codecs.blood     # OpenAI-compatible, Anthropic, Gemini codecs
-│       ├── control.blood    # Rate limiter, backoff, pricing, cache keys
-│       ├── store.blood      # SQLite cache and run store
-│       ├── live.blood       # LmClient.Live HTTP layer
-│       └── lm_tests.blood   # 12 offline tests
+│   ├── assay-lm/
+│   │   ├── package.blood    # name: assay.lm, deps: http, bsqlite
+│   │   ├── codecs.blood     # OpenAI-compatible, Anthropic, Gemini codecs
+│   │   ├── control.blood    # Rate limiter, backoff, pricing, cache keys
+│   │   ├── store.blood      # SQLite cache and run store
+│   │   ├── live.blood       # LmClient.Live HTTP layer
+│   │   └── lm_tests.blood   # 12 offline tests
+│   └── assay-opt/
+│       ├── package.blood    # name: assay.opt, deps: core, metrics, lm
+│       ├── types.blood      # Scorer, configs, result types
+│       ├── evaluator.blood  # Bounded-concurrency evaluator and summaries
+│       ├── common.blood     # RNG, demos, reflection prompts, checkpoint helpers
+│       ├── bootstrap.blood  # BootstrapFewShot and BootstrapRS
+│       ├── mipro.blood      # MIPROv2 with categorical TPE
+│       ├── gepa.blood       # GEPA frontier, reflection, budgets
+│       ├── simba.blood      # SIMBA variance mining and rule synthesis
+│       └── opt_tests.blood  # 13 offline tests
 ├── PLAN.md                  # Roadmap and design notes
 ├── CONTRIBUTING.md
 ├── CODE_OF_CONDUCT.md
@@ -192,6 +292,29 @@ let score = assay.metrics.eval_metric(cfg, example, prediction)?
 
 For `llm_judge`, provide an `assay.core.LmClient` layer; for `exec`, provide
 `std.sys.Process` (or `std.sys.Host` in a test or `main`).
+
+### Evaluate a compiled program
+
+`evaluate` needs the task services plus a `Scorer` layer; concurrency is clamped to 1-64
+workers and never exceeds the number of examples:
+
+```blood
+let metric = assay.metrics.parse_metric_config("exact_match:field=department")?
+let program = assay.core.baseline_program(spec.clone())
+let report = provide {
+    std.tasks.PoolTasks,
+    MyLmClient,
+    assay.opt.Scorer.Metric(metric, spec.lm.clone()),
+    assay.core.ToolRunner.Disabled,
+} {
+    assay.opt.evaluate(spec.clone(), program.clone(), val.clone(), 8)
+}
+let mean = report.summary.mean_score
+```
+
+The optimizer functions (`bootstrap_few_shot`, `bootstrap_random_search`, `mipro_v2`, `gepa`,
+and `simba`) also need a `std.sys.Fs` layer for checkpoint access, even when `checkpoint_db` is
+empty; tests provide `std.sys.MemFs`.
 
 ### Use the live provider layer
 
@@ -243,8 +366,8 @@ Assay does not support DSPy whole-program pickle directories. Field prefixes are
 ## Design notes
 
 - **Blood 0.0.28 facts used here:** JSON comes from `std.json`; TOML, CSV, regex, HTTP, and
-  SQLite come from first-party packages; the CLI will use `@derive(cli.Command)`; concurrency
-  will use `std.tasks`; storage uses `pkg/bsqlite`.
+  SQLite come from first-party packages; the CLI will use `@derive(cli.Command)`; the evaluator
+  and optimizers use `std.tasks` (workers clamped to 1-64); storage uses `pkg/bsqlite`.
 - **Pure core:** `assay.core` declares `caps: []`. Execution effects are explicit `needs` clauses
   and tests provide deterministic layers.
 - **No stubs:** implemented code paths are covered by tests; untested edge cases and planned

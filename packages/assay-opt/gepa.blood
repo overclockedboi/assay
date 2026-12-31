@@ -1,0 +1,477 @@
+/// GEPA: per-example Pareto frontier, parent sampling, minibatch reflection on failed
+/// trajectories and metric feedback, instruction mutation, lineage tracking, budgets,
+/// and SQLite checkpoint/resume through `assay.lm`'s run and Pareto stores.
+namespace assay.opt
+
+@derive(std.Json)
+struct GepaCandidate {
+    id: u64
+    parent: Option<u64>
+    generation: u64
+    instruction: str
+    demos: Vec<assay.core.Demo>
+    mutation: str
+    val_score: f64
+    minibatch_score: f64
+    results: Vec<ExampleResult>
+}
+
+@derive(std.Json)
+struct GepaFrontierEntry {
+    example_id: str
+    candidate_id: u64
+    score: f64
+    instruction: str
+    demos: Vec<assay.core.Demo>
+}
+
+@derive(std.Json)
+struct GepaCheckpoint {
+    candidates: Vec<GepaCandidate>
+    frontier: Vec<GepaFrontierEntry>
+    lineage: Vec<LineageEntry>
+    stopped_reason: str = ""
+    best_id: u64
+    baseline_score: f64
+    best_score: f64
+    next_generation: u64
+    rng_state: u64
+    metric_calls: u64
+    cost_usd: f64
+}
+
+fn find_candidate(candidates: Vec<GepaCandidate>, id: u64) -> GepaCandidate {
+    for candidate in candidates.clone() {
+        if candidate.id == id {
+            return candidate.clone()
+        }
+    }
+    if candidates.len() > 0 {
+        candidates[0].clone()
+    } else {
+        GepaCandidate {
+            id: 0,
+            parent: Option.None,
+            generation: 0,
+            instruction: "",
+            demos: Vec.new<assay.core.Demo>(),
+            mutation: "empty",
+            val_score: 0.0,
+            minibatch_score: 0.0,
+            results: Vec.new<ExampleResult>(),
+        }
+    }
+}
+
+fn pick_parent(frontier: Vec<GepaFrontierEntry>, val: Vec<assay.core.Example>, best_id: u64, state: u64) -> (u64, u64) {
+    if val.len() == 0 {
+        return (state, best_id)
+    }
+    let (next, r) = rng_below(state, val.len())
+    let example_id = val[r].id.clone()
+    let chosen = best_id
+    for entry in frontier {
+        if entry.example_id == example_id {
+            chosen = entry.candidate_id
+            break
+        }
+    }
+    (next, chosen)
+}
+
+fn result_in_list(results: Vec<ExampleResult>, id: str) -> bool {
+    for result in results {
+        if result.example_id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn reflection_minibatch(parent: GepaCandidate, size: u64, threshold: f64) -> Vec<ExampleResult> {
+    let chosen = Vec.new<ExampleResult>()
+    let limit = if size == 0 { 1 } else { size }
+    for result in parent.results.clone() {
+        if chosen.len() >= limit {
+            break
+        }
+        if !result.error.is_empty() || result.score < threshold {
+            chosen.push(result.clone())
+        }
+    }
+    if chosen.len() < limit {
+        for result in parent.results.clone() {
+            if chosen.len() >= limit {
+                break
+            }
+            if !result_in_list(chosen.clone(), result.example_id.clone()) {
+                chosen.push(result.clone())
+            }
+        }
+    }
+    chosen
+}
+
+fn mean_over_selected(selected: Vec<ExampleResult>, candidate_results: Vec<ExampleResult>) -> f64 {
+    let sum = 0.0
+    let count: u64 = 0
+    for s in selected {
+        for r in candidate_results.clone() {
+            if s.example_id == r.example_id {
+                sum += r.score
+                count += 1
+                break
+            }
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count.to_f64()
+    }
+}
+
+fn update_frontier(
+    frontier: Vec<GepaFrontierEntry>,
+    result: ExampleResult,
+    candidate: GepaCandidate,
+) -> Vec<GepaFrontierEntry> {
+    let out = Vec.new<GepaFrontierEntry>()
+    let found = false
+    for entry in frontier {
+        if entry.example_id == result.example_id {
+            found = true
+            if result.score > entry.score {
+                out.push(GepaFrontierEntry {
+                    example_id: entry.example_id.clone(),
+                    candidate_id: candidate.id,
+                    score: result.score,
+                    instruction: candidate.instruction.clone(),
+                    demos: candidate.demos.clone(),
+                })
+            } else {
+                out.push(entry.clone())
+            }
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !found {
+        out.push(GepaFrontierEntry {
+            example_id: result.example_id.clone(),
+            candidate_id: candidate.id,
+            score: result.score,
+            instruction: candidate.instruction.clone(),
+            demos: candidate.demos.clone(),
+        })
+    }
+    out
+}
+
+fn save_gepa_frontier(db: str, run_id: str, frontier: Vec<GepaFrontierEntry>) needs { std.sys.Fs } fails { OptError } {
+    let records = Vec.new<assay.lm.ParetoRecord>()
+    for entry in frontier {
+        records.push(assay.lm.ParetoRecord {
+            run_id: run_id.clone(),
+            example_id: entry.example_id.clone(),
+            score: entry.score,
+            payload: std.json.encode(entry),
+        })
+    }
+    let outcome: Result<bool, assay.lm.StoreError> = try {
+        assay.lm.replace_pareto_entries(db, run_id, records)?
+        true
+    }
+    match outcome {
+        .Ok(_) => {},
+        .Err(err) => fail OptError { message: "save pareto entries: ${err.message}" },
+    }
+}
+
+fn load_gepa_frontier(db: str, run_id: str) -> Vec<GepaFrontierEntry> needs { std.sys.Fs } fails { OptError } {
+    let res: Result<Vec<assay.lm.ParetoRecord>, assay.lm.StoreError> = try assay.lm.load_pareto_entries(db, run_id)
+    match res {
+        .Ok(records) => {
+            let out = Vec.new<GepaFrontierEntry>()
+            for record in records {
+                let parsed: Result<GepaFrontierEntry, std.json.Bad> = try std.json.decode<GepaFrontierEntry>(record.payload.clone())
+                match parsed {
+                    .Ok(entry) => {
+                        let restored = GepaFrontierEntry {
+                            example_id: record.example_id.clone(),
+                            candidate_id: entry.candidate_id,
+                            score: record.score,
+                            instruction: entry.instruction.clone(),
+                            demos: entry.demos.clone(),
+                        }
+                        out.push(restored)
+                    },
+                    .Err(_) => fail OptError { message: "pareto entry '${record.example_id}' has an invalid payload" },
+                }
+            }
+            out
+        },
+        .Err(err) => fail OptError { message: "load pareto entries: ${err.message}" },
+    }
+}
+
+/// GEPA optimizer: samples a parent from the per-example Pareto frontier, reflects on a
+/// minibatch of failed trajectories and metric feedback, mutates the instruction, and
+/// tracks lineage and budgets (`max_metric_calls`, `max_usd`, `max_generations`).
+pub fn gepa(
+    spec: assay.core.ProgramSpec,
+    val: Vec<assay.core.Example>,
+    config: GepaConfig,
+) -> OptimizeResult needs { assay.core.LmClient, assay.core.ToolRunner, Scorer, std.tasks.Tasks, std.sys.Fs } fails { OptError } {
+    let module_id = require_module(spec.clone())?
+    let baseline = assay.core.baseline_program(spec.clone())
+    let baseline_instruction = module_instruction(baseline.clone(), module_id.clone(), spec.modules[0].instruction.clone())
+    let optimizer = "gepa"
+    let run_id = effective_run_id(spec.clone(), optimizer, config.run_id.clone())
+    let db = config.checkpoint_db.trim().clone()
+    let track = !db.is_empty()
+    let threshold = std.num.clamp(config.threshold, 0.0, 1.0)
+    let minibatch_size = if config.minibatch_size == 0 { 1 } else { config.minibatch_size }
+    let created_ms = now_ms()
+    let resumed = false
+    let trials = Vec.new<TrialResult>()
+    let cp = GepaCheckpoint {
+        candidates: Vec.new<GepaCandidate>(),
+        frontier: Vec.new<GepaFrontierEntry>(),
+        lineage: Vec.new<LineageEntry>(),
+        stopped_reason: "",
+        best_id: 0,
+        baseline_score: 0.0,
+        best_score: 0.0,
+        next_generation: 1,
+        rng_state: config.seed ^ 0x9e3779b97f4a7c15,
+        metric_calls: 0,
+        cost_usd: 0.0,
+    }
+
+    if track && config.resume {
+        match load_opt_run(db.clone(), run_id.clone())? {
+            .Some(record) => {
+                created_ms = record.created_ms
+                let parsed: Result<GepaCheckpoint, std.json.Bad> = try std.json.decode<GepaCheckpoint>(record.payload.clone())
+                match parsed {
+                    .Ok(loaded) => {
+                        cp.candidates = loaded.candidates.clone()
+                        cp.frontier = loaded.frontier.clone()
+                        cp.lineage = loaded.lineage.clone()
+                        cp.stopped_reason = loaded.stopped_reason.clone()
+                        cp.best_id = loaded.best_id
+                        cp.baseline_score = loaded.baseline_score
+                        cp.best_score = loaded.best_score
+                        cp.next_generation = loaded.next_generation
+                        cp.rng_state = loaded.rng_state
+                        cp.metric_calls = loaded.metric_calls
+                        cp.cost_usd = loaded.cost_usd
+                    },
+                    .Err(_) => fail OptError { message: "checkpoint payload for run '$run_id' is not a GEPA checkpoint" },
+                }
+                let stored_trials = load_trial_results(db.clone(), run_id.clone())?
+                for trial in stored_trials {
+                    trials.push(trial.clone())
+                }
+                let stored_frontier = load_gepa_frontier(db.clone(), run_id.clone())?
+                if stored_frontier.len() > 0 {
+                    cp.frontier = stored_frontier
+                }
+                resumed = true
+            },
+            .None => {},
+        }
+    }
+
+    if !resumed {
+        let budget = config.max_metric_calls
+        let examples = if budget > 0 && budget < val.len() {
+            let subset = Vec.new<assay.core.Example>()
+            for i in 0..budget {
+                subset.push(val[i].clone())
+            }
+            subset
+        } else {
+            val.clone()
+        }
+        let base_report = evaluate(spec.clone(), baseline.clone(), examples.clone(), config.max_concurrency)
+        let base_candidate = GepaCandidate {
+            id: 0,
+            parent: Option.None,
+            generation: 0,
+            instruction: baseline_instruction.clone(),
+            demos: Vec.new<assay.core.Demo>(),
+            mutation: "baseline",
+            val_score: base_report.summary.mean_score,
+            minibatch_score: 0.0,
+            results: base_report.results.clone(),
+        }
+        cp.candidates = [base_candidate.clone()].to_vec()
+        for result in base_report.results.clone() {
+            cp.frontier.push(GepaFrontierEntry {
+                example_id: result.example_id.clone(),
+                candidate_id: 0,
+                score: result.score,
+                instruction: baseline_instruction.clone(),
+                demos: Vec.new<assay.core.Demo>(),
+            })
+        }
+        cp.baseline_score = base_report.summary.mean_score
+        cp.best_score = cp.baseline_score
+        cp.best_id = 0
+        cp.metric_calls = base_report.summary.count
+        cp.cost_usd = base_report.summary.cost_usd
+        cp.lineage.push(LineageEntry {
+            candidate_id: 0,
+            parent_id: Option.None,
+            generation: 0,
+            mutation: "baseline",
+            score: cp.baseline_score,
+            minibatch_score: 0.0,
+            instruction: baseline_instruction.clone(),
+            demo_count: 0,
+        })
+        let baseline_trial = TrialResult {
+            trial_index: 0,
+            optimizer: optimizer.clone(),
+            label: "baseline",
+            score: cp.baseline_score,
+            generation: 0,
+            instruction: baseline_instruction.clone(),
+            demo_count: 0,
+            parent: Option.None,
+        }
+        trials.push(baseline_trial.clone())
+        if track {
+            save_trial_result(db.clone(), run_id.clone(), baseline_trial)?
+            save_gepa_frontier(db.clone(), run_id.clone(), cp.frontier.clone())?
+            save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, cp.baseline_score, cp.best_score, std.json.encode(cp.clone()), created_ms)?
+        }
+    }
+
+    let mut_continue = true
+    while mut_continue {
+        if val.len() == 0 {
+            cp.stopped_reason = "no_validation_examples"
+            break
+        }
+        if cp.next_generation - 1 >= config.max_generations {
+            cp.stopped_reason = "max_generations"
+            break
+        }
+        if config.max_metric_calls > 0 && cp.metric_calls + val.len() > config.max_metric_calls {
+            cp.stopped_reason = "max_metric_calls"
+            break
+        }
+        if config.max_usd > 0.0 && cp.cost_usd >= config.max_usd {
+            cp.stopped_reason = "max_usd"
+            break
+        }
+
+        let (next_rng, parent_id) = pick_parent(cp.frontier.clone(), val.clone(), cp.best_id, cp.rng_state)
+        cp.rng_state = next_rng
+        let parent = find_candidate(cp.candidates.clone(), parent_id)
+        let selected = reflection_minibatch(parent.clone(), minibatch_size, threshold)
+        let raw_failures = failed_summary(selected.clone(), val.clone(), threshold, std.num.max(1, minibatch_size))
+        let failures = if raw_failures.is_empty() {
+            "No failed examples in the selected minibatch; keep the instruction robust."
+        } else {
+            raw_failures
+        }
+        let outcome = rewrite_instruction(
+            spec.clone(),
+            parent.instruction.clone(),
+            failures,
+            "Make the instruction fix the failed cases without breaking passed examples.",
+        )
+        cp.cost_usd += outcome.cost_usd
+        if config.max_usd > 0.0 && cp.cost_usd >= config.max_usd {
+            cp.stopped_reason = "max_usd"
+            break
+        }
+
+        let candidate_id = cp.candidates.len()
+        let generation = cp.next_generation
+        let demos = parent.demos.clone()
+        let candidate_program = program_candidate(baseline.clone(), module_id.clone(), outcome.instruction.clone(), demos.clone())
+        let report = evaluate(spec.clone(), candidate_program.clone(), val.clone(), config.max_concurrency)
+        cp.metric_calls += report.summary.count
+        cp.cost_usd += report.summary.cost_usd
+        let minibatch_score = mean_over_selected(selected.clone(), report.results.clone())
+        let candidate = GepaCandidate {
+            id: candidate_id,
+            parent: Option.Some(parent.id),
+            generation: generation,
+            instruction: outcome.instruction.clone(),
+            demos: demos.clone(),
+            mutation: outcome.mutation.clone(),
+            val_score: report.summary.mean_score,
+            minibatch_score: minibatch_score,
+            results: report.results.clone(),
+        }
+        cp.candidates.push(candidate.clone())
+        for result in report.results.clone() {
+            cp.frontier = update_frontier(cp.frontier.clone(), result, candidate.clone())
+        }
+        if report.summary.mean_score > cp.best_score {
+            cp.best_score = report.summary.mean_score
+            cp.best_id = candidate_id
+        }
+        cp.lineage.push(LineageEntry {
+            candidate_id: candidate_id,
+            parent_id: Option.Some(parent.id),
+            generation: generation,
+            mutation: outcome.mutation.clone(),
+            score: report.summary.mean_score,
+            minibatch_score: minibatch_score,
+            instruction: outcome.instruction.clone(),
+            demo_count: demos.len(),
+        })
+        let trial = TrialResult {
+            trial_index: candidate_id,
+            optimizer: optimizer.clone(),
+            label: "generation $generation ${outcome.mutation}",
+            score: report.summary.mean_score,
+            generation: generation,
+            instruction: outcome.instruction.clone(),
+            demo_count: demos.len(),
+            parent: Option.Some(parent.id),
+        }
+        trials.push(trial.clone())
+        cp.next_generation += 1
+        if track {
+            save_trial_result(db.clone(), run_id.clone(), trial)?
+            save_gepa_frontier(db.clone(), run_id.clone(), cp.frontier.clone())?
+            save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, cp.baseline_score, cp.best_score, std.json.encode(cp.clone()), created_ms)?
+        }
+    }
+
+    if track {
+        save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, cp.baseline_score, cp.best_score, std.json.encode(cp.clone()), created_ms)?
+    }
+
+    let best_candidate = find_candidate(cp.candidates.clone(), cp.best_id)
+    let best_program = program_candidate(baseline.clone(), module_id.clone(), best_candidate.instruction.clone(), best_candidate.demos.clone())
+    let validation = EvalReport {
+        summary: summarize(best_candidate.results.clone()),
+        results: best_candidate.results.clone(),
+    }
+    let history = Vec.new<f64>()
+    for entry in cp.lineage.clone() {
+        history.push(entry.score)
+    }
+    let program = finalize_program(best_program, optimizer, cp.baseline_score, cp.best_score, history)
+    OptimizeResult {
+        program: program,
+        baseline_score: cp.baseline_score,
+        best_score: cp.best_score,
+        validation: validation,
+        trials: trials,
+        lineage: cp.lineage.clone(),
+        metric_calls: cp.metric_calls,
+        generations: cp.next_generation - 1,
+        cost_usd: cp.cost_usd,
+        resumed: resumed,
+    }
+}

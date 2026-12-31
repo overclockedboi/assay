@@ -1,0 +1,524 @@
+/// MIPROv2: grounded instruction proposals, bootstrapped demo sets, categorical TPE
+/// search over instruction and demo choices, minibatch trials, validation checkpoints,
+/// and SQLite resume through `assay.lm`'s run store.
+namespace assay.opt
+
+@derive(std.Json)
+struct MiproTrialState {
+    ins: u64
+    demo: u64
+    minibatch_score: f64
+    val_score: f64
+    checkpointed: bool
+}
+
+@derive(std.Json)
+struct MiproCheckpoint {
+    instructions: Vec<str>
+    demo_sets: Vec<Vec<assay.core.Demo>>
+    trials: Vec<MiproTrialState>
+    baseline_score: f64
+    best_score: f64
+    best_ins: u64
+    best_demo: u64
+    metric_calls: u64
+    cost_usd: f64
+    rng_state: u64
+}
+
+fn list_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn mipro_tactic(index: u64) -> str {
+    let tactics = ["Focus on the label rules and edge cases.", "Use the labeled examples to guide each decision.", "State the decision rule plainly and briefly."]
+    if index < tactics.len() {
+        tactics[index].clone()
+    } else {
+        tactics[index % tactics.len()].clone()
+    }
+}
+
+fn demo_hint(demos: Vec<assay.core.Demo>, limit: u64) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for demo in demos {
+        if taken >= limit {
+            break
+        }
+        let line = "input ${std.json.encode(demo.inputs.clone())} -> output ${std.json.encode(demo.outputs.clone())}"
+        if out.is_empty() { out = line } else { out = "$out\n$line" }
+        taken += 1
+    }
+    out
+}
+
+fn build_demo_sets(
+    rollout: TeacherRollout,
+    num_sets: u64,
+    seed: u64,
+    threshold: f64,
+) -> Vec<Vec<assay.core.Demo>> {
+    let sets = Vec.new<Vec<assay.core.Demo>>()
+    let count = if num_sets == 0 { 1 } else { num_sets }
+    // Set 0 is always the empty demo set (the baseline).
+    sets.push(Vec.new<assay.core.Demo>())
+    if count <= 1 {
+        return sets
+    }
+    let verified = take_demos(rollout.verified.clone(), 4)
+    let mut_first = if verified.len() > 0 { verified } else { take_demos(rollout.combined.clone(), 4) }
+    sets.push(mut_first.clone())
+    let pool = rollout.combined.clone()
+    let index: u64 = 2
+    while index < count {
+        if pool.len() == 0 {
+            sets.push(Vec.new<assay.core.Demo>())
+        } else {
+            let (_, mixed) = next_rand(seed ^ index ^ 0x9e3779b97f4a7c15)
+            let max_size = std.num.min(4, pool.len())
+            let size = 1 + (mixed % max_size)
+            let order = shuffled_indices(pool.len(), mixed)
+            let subset = Vec.new<assay.core.Demo>()
+            for i in 0..order.len() {
+                if subset.len() >= size {
+                    break
+                }
+                subset.push(pool[order[i]].clone())
+            }
+            sets.push(subset.clone())
+        }
+        index += 1
+    }
+    sets
+}
+
+fn score_cutoff(trials: Vec<MiproTrialState>) -> f64 {
+    if trials.len() == 0 {
+        return 0.0
+    }
+    let vals = Vec.new<f64>()
+    for trial in trials {
+        vals.push(trial.minibatch_score)
+    }
+    let n = vals.len()
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            vals[j - 1] = key
+            j -= 1
+        }
+    }
+    vals[n / 2]
+}
+
+fn sample_weighted(state: u64, weights: Vec<f64>) -> (u64, u64) {
+    if weights.len() == 0 {
+        return (state, 0)
+    }
+    let total = 0.0
+    for w in weights.clone() {
+        if w > 0.0 {
+            total += w
+        }
+    }
+    if total <= 0.0 {
+        return rng_below(state, weights.len())
+    }
+    let (next, r) = next_rand(state)
+    let unit = (r.to_f64() / 18_446_744_073_709_551_616.0) * total
+    let acc = 0.0
+    let picked = weights.len() - 1
+    for i in 0..weights.len() {
+        if weights[i] > 0.0 {
+            acc += weights[i]
+            if unit < acc {
+                picked = i
+                break
+            }
+        }
+    }
+    (next, picked)
+}
+
+fn pair_tried(trials: Vec<MiproTrialState>, ins: u64, demo: u64) -> bool {
+    for trial in trials {
+        if trial.ins == ins && trial.demo == demo {
+            return true
+        }
+    }
+    false
+}
+
+/// Categorical TPE over discrete instruction and demo-set choices. It splits trial
+/// history at the median into good and bad groups, weights each choice by smoothed
+/// good/bad counts, samples one choice per dimension, and falls back to a random
+/// untried pair whenever the sample repeats an evaluated combination.
+fn tpe_select(
+    ins_count: u64,
+    demo_count: u64,
+    trials: Vec<MiproTrialState>,
+    state: u64,
+) -> (u64, u64, u64) {
+    if ins_count == 0 || demo_count == 0 {
+        return (state, 0, 0)
+    }
+    let untried = Vec.new<(u64, u64)>()
+    for i in 0..ins_count {
+        for j in 0..demo_count {
+            if !pair_tried(trials.clone(), i, j) {
+                untried.push((i, j))
+            }
+        }
+    }
+    if trials.len() == 0 {
+        if untried.len() > 0 {
+            let (next, r) = rng_below(state, untried.len())
+            let pair = untried[r]
+            return (next, pair.0, pair.1)
+        }
+        let (next, r) = rng_below(state, ins_count * demo_count)
+        return (next, r / demo_count, r % demo_count)
+    }
+
+    let cutoff = score_cutoff(trials.clone())
+    let good_ins: Vec<u64> = Vec.filled<u64>(ins_count, 0)
+    let bad_ins: Vec<u64> = Vec.filled<u64>(ins_count, 0)
+    let good_demo: Vec<u64> = Vec.filled<u64>(demo_count, 0)
+    let bad_demo: Vec<u64> = Vec.filled<u64>(demo_count, 0)
+    for trial in trials.clone() {
+        let good = trial.minibatch_score >= cutoff
+        if good {
+            good_ins[trial.ins] += 1
+            good_demo[trial.demo] += 1
+        } else {
+            bad_ins[trial.ins] += 1
+            bad_demo[trial.demo] += 1
+        }
+    }
+    let w_ins = Vec.new<f64>()
+    for i in 0..ins_count {
+        w_ins.push((good_ins[i].to_f64() + 1.0) / (bad_ins[i].to_f64() + 1.0))
+    }
+    let w_demo = Vec.new<f64>()
+    for i in 0..demo_count {
+        w_demo.push((good_demo[i].to_f64() + 1.0) / (bad_demo[i].to_f64() + 1.0))
+    }
+    let (s1, ins) = sample_weighted(state, w_ins)
+    let (s2, demo) = sample_weighted(s1, w_demo)
+    if !pair_tried(trials.clone(), ins, demo) {
+        return (s2, ins, demo)
+    }
+    if untried.len() > 0 {
+        let (s3, r) = rng_below(s2, untried.len())
+        let pair = untried[r]
+        return (s3, pair.0, pair.1)
+    }
+    (s2, ins, demo)
+}
+
+fn sample_indices(count: u64, size: u64, seed: u64) -> Vec<u64> {
+    let order = shuffled_indices(count, seed)
+    let out = Vec.new<u64>()
+    let limit = std.num.min(size, count)
+    for i in 0..order.len() {
+        if out.len() >= limit {
+            break
+        }
+        out.push(order[i])
+    }
+    out
+}
+
+fn pick_examples(examples: Vec<assay.core.Example>, indices: Vec<u64>) -> Vec<assay.core.Example> {
+    let out = Vec.new<assay.core.Example>()
+    for i in indices {
+        if i < examples.len() {
+            out.push(examples[i].clone())
+        }
+    }
+    out
+}
+
+/// MIPROv2 optimizer: proposes grounded instructions, builds bootstrapped and labeled
+/// demo sets, searches instruction/demo choices with categorical TPE on minibatches, and
+/// checkpoints the best candidate against full validation.
+pub fn mipro_v2(
+    spec: assay.core.ProgramSpec,
+    train: Vec<assay.core.Example>,
+    val: Vec<assay.core.Example>,
+    config: MiproConfig,
+) -> OptimizeResult needs { assay.core.LmClient, assay.core.ToolRunner, Scorer, std.tasks.Tasks, std.sys.Fs } fails { OptError } {
+    let module_id = require_module(spec.clone())?
+    let baseline = assay.core.baseline_program(spec.clone())
+    let baseline_instruction = module_instruction(baseline.clone(), module_id.clone(), spec.modules[0].instruction.clone())
+    let optimizer = "mipro_v2"
+    let run_id = effective_run_id(spec.clone(), optimizer, config.run_id.clone())
+    let db = config.checkpoint_db.trim().clone()
+    let track = !db.is_empty()
+    let threshold = std.num.clamp(config.threshold, 0.0, 1.0)
+    let max_trials = config.max_trials
+    let minibatch_size = if config.minibatch_size == 0 { 1 } else { config.minibatch_size }
+    let checkpoint_every = if config.checkpoint_every == 0 { max_trials + 1 } else { config.checkpoint_every }
+    let created_ms = now_ms()
+    let resumed = false
+
+    let instructions = Vec.new<str>()
+    let demo_sets = Vec.new<Vec<assay.core.Demo>>()
+    let trial_states = Vec.new<MiproTrialState>()
+    let trials = Vec.new<TrialResult>()
+    let baseline_score = 0.0
+    let best_score = 0.0
+    let best_ins: u64 = 0
+    let best_demo: u64 = 0
+    let metric_calls: u64 = 0
+    let cost_usd = 0.0
+    let rng_state = config.seed ^ 0x9e3779b97f4a7c15
+
+    if track && config.resume {
+        match load_opt_run(db.clone(), run_id.clone())? {
+            .Some(record) => {
+                created_ms = record.created_ms
+                let parsed: Result<MiproCheckpoint, std.json.Bad> = try std.json.decode<MiproCheckpoint>(record.payload.clone())
+                match parsed {
+                    .Ok(cp) => {
+                        for item in cp.instructions.clone() {
+                            instructions.push(item.clone())
+                        }
+                        for set in cp.demo_sets.clone() {
+                            demo_sets.push(set.clone())
+                        }
+                        for trial in cp.trials.clone() {
+                            trial_states.push(trial.clone())
+                        }
+                        baseline_score = cp.baseline_score
+                        best_score = cp.best_score
+                        best_ins = cp.best_ins
+                        best_demo = cp.best_demo
+                        metric_calls = cp.metric_calls
+                        cost_usd = cp.cost_usd
+                        rng_state = cp.rng_state
+                        resumed = true
+                    },
+                    .Err(_) => fail OptError { message: "checkpoint payload for run '$run_id' is not a MIPROv2 checkpoint" },
+                }
+                let loaded = load_trial_results(db.clone(), run_id.clone())?
+                for trial in loaded {
+                    trials.push(trial.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+
+    if !resumed {
+        let base_report = evaluate(spec.clone(), baseline.clone(), val.clone(), config.max_concurrency)
+        baseline_score = base_report.summary.mean_score
+        best_score = baseline_score
+        metric_calls += base_report.summary.count
+        cost_usd += base_report.summary.cost_usd
+
+        let rollout = teacher_rollout(
+            spec.clone(),
+            baseline.clone(),
+            module_id.clone(),
+            baseline_instruction.clone(),
+            train.clone(),
+            2,
+            4,
+            threshold,
+            config.max_concurrency,
+        )
+        metric_calls += rollout.report.summary.count
+        cost_usd += rollout.report.summary.cost_usd
+
+        instructions.push(baseline_instruction.clone())
+        let proposal_count = if config.num_instruction_candidates <= 1 { 0 } else { config.num_instruction_candidates - 1 }
+        let hint = demo_hint(rollout.verified.clone(), 2)
+        for i in 0..proposal_count {
+            let tactic = mipro_tactic(i)
+            let proposal = propose_instruction(spec.clone(), baseline_instruction.clone(), tactic, hint.clone())
+            cost_usd += proposal.cost_usd
+            if !proposal.instruction.trim().is_empty() && !list_contains(instructions.clone(), proposal.instruction.clone()) {
+                instructions.push(proposal.instruction.clone())
+            }
+        }
+        let sets = build_demo_sets(rollout, config.num_demo_sets, config.seed, threshold)
+        for set in sets {
+            demo_sets.push(set.clone())
+        }
+        if track {
+            let cp = MiproCheckpoint {
+                instructions: instructions.clone(),
+                demo_sets: demo_sets.clone(),
+                trials: trial_states.clone(),
+                baseline_score: baseline_score,
+                best_score: best_score,
+                best_ins: best_ins,
+                best_demo: best_demo,
+                metric_calls: metric_calls,
+                cost_usd: cost_usd,
+                rng_state: rng_state,
+            }
+            save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, baseline_score, best_score, std.json.encode(cp), created_ms)?
+        }
+    }
+
+    let start = trial_states.len()
+    let best_minibatch = 0.0
+    for trial in trial_states.clone() {
+        if trial.minibatch_score > best_minibatch {
+            best_minibatch = trial.minibatch_score
+        }
+    }
+
+    for trial_index in start..max_trials {
+        let (next_state, ins_idx, demo_idx) = tpe_select(instructions.len(), demo_sets.len(), trial_states.clone(), rng_state)
+        rng_state = next_state
+        let instruction = instructions[ins_idx].clone()
+        let demos = demo_sets[demo_idx].clone()
+        let candidate = program_candidate(baseline.clone(), module_id.clone(), instruction.clone(), demos.clone())
+        let source = if train.len() > 0 { train.clone() } else { val.clone() }
+        let batch_indices = sample_indices(source.len(), minibatch_size, config.seed ^ trial_index ^ 0x517cc1b727220a95)
+        let batch = pick_examples(source, batch_indices)
+        let mb_report = evaluate(spec.clone(), candidate.clone(), batch, config.max_concurrency)
+        metric_calls += mb_report.summary.count
+        cost_usd += mb_report.summary.cost_usd
+        let minibatch_score = mb_report.summary.mean_score
+
+        let due = ((trial_index + 1) % checkpoint_every == 0)
+            || (trial_index + 1 == max_trials)
+            || (minibatch_score > best_minibatch + 0.000001)
+            || (trial_states.len() == 0)
+        let checkpointed = due
+        let val_score: f64 = if checkpointed {
+            let val_report = evaluate(spec.clone(), candidate.clone(), val.clone(), config.max_concurrency)
+            metric_calls += val_report.summary.count
+            cost_usd += val_report.summary.cost_usd
+            val_report.summary.mean_score
+        } else {
+            -1.0
+        }
+        if checkpointed && val_score > best_score {
+            best_score = val_score
+            best_ins = ins_idx
+            best_demo = demo_idx
+        }
+        if minibatch_score > best_minibatch {
+            best_minibatch = minibatch_score
+        }
+        let state = MiproTrialState {
+            ins: ins_idx,
+            demo: demo_idx,
+            minibatch_score: minibatch_score,
+            val_score: val_score,
+            checkpointed: checkpointed,
+        }
+        trial_states.push(state.clone())
+        let trial = TrialResult {
+            trial_index: trial_index,
+            optimizer: optimizer.clone(),
+            label: "tpe trial ${trial_index + 1}",
+            score: minibatch_score,
+            generation: 0,
+            instruction: instruction.clone(),
+            demo_count: demos.len(),
+            parent: Option.None,
+        }
+        trials.push(trial.clone())
+        if track {
+            let cp = MiproCheckpoint {
+                instructions: instructions.clone(),
+                demo_sets: demo_sets.clone(),
+                trials: trial_states.clone(),
+                baseline_score: baseline_score,
+                best_score: best_score,
+                best_ins: best_ins,
+                best_demo: best_demo,
+                metric_calls: metric_calls,
+                cost_usd: cost_usd,
+                rng_state: rng_state,
+            }
+            save_trial_result(db.clone(), run_id.clone(), trial)?
+            save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, baseline_score, best_score, std.json.encode(cp), created_ms)?
+        }
+    }
+
+    let best_instruction = if best_ins < instructions.len() { instructions[best_ins].clone() } else { baseline_instruction.clone() }
+    let best_demos = if best_demo < demo_sets.len() { demo_sets[best_demo].clone() } else { Vec.new<assay.core.Demo>() }
+    let best_program = program_candidate(baseline.clone(), module_id.clone(), best_instruction.clone(), best_demos.clone())
+    let final_report = evaluate(spec.clone(), best_program.clone(), val.clone(), config.max_concurrency)
+    metric_calls += final_report.summary.count
+    cost_usd += final_report.summary.cost_usd
+    let final_best = final_report.summary.mean_score
+    let best_score = final_best
+
+    let history = Vec.new<f64>()
+    history.push(baseline_score)
+    for state in trial_states.clone() {
+        if state.checkpointed {
+            history.push(state.val_score)
+        }
+    }
+    history.push(final_best)
+    let lineage = Vec.new<LineageEntry>()
+    lineage.push(LineageEntry {
+        candidate_id: 0,
+        parent_id: Option.None,
+        generation: 0,
+        mutation: "baseline",
+        score: baseline_score,
+        minibatch_score: 0.0,
+        instruction: baseline_instruction.clone(),
+        demo_count: 0,
+    })
+    for i in 0..trials.len() {
+        let trial = trials[i].clone()
+        let mb = if i < trial_states.len() { trial_states[i].minibatch_score } else { trial.score }
+        lineage.push(LineageEntry {
+            candidate_id: trial.trial_index + 1,
+            parent_id: Option.None,
+            generation: 0,
+            mutation: "tpe_trial",
+            score: mb,
+            minibatch_score: mb,
+            instruction: trial.instruction.clone(),
+            demo_count: trial.demo_count,
+        })
+    }
+    let program = finalize_program(best_program, optimizer, baseline_score, best_score, history)
+    if track {
+        let cp = MiproCheckpoint {
+            instructions: instructions.clone(),
+            demo_sets: demo_sets.clone(),
+            trials: trial_states.clone(),
+            baseline_score: baseline_score,
+            best_score: best_score,
+            best_ins: best_ins,
+            best_demo: best_demo,
+            metric_calls: metric_calls,
+            cost_usd: cost_usd,
+            rng_state: rng_state,
+        }
+        save_opt_run(db.clone(), run_id.clone(), spec.clone(), optimizer, baseline_score, best_score, std.json.encode(cp), created_ms)?
+    }
+    OptimizeResult {
+        program: program,
+        baseline_score: baseline_score,
+        best_score: best_score,
+        validation: final_report,
+        trials: trials,
+        lineage: lineage,
+        metric_calls: metric_calls,
+        generations: 0,
+        cost_usd: cost_usd,
+        resumed: resumed,
+    }
+}

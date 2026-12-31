@@ -56,7 +56,7 @@ assay/
 │   ├── assay-core/              # IMPLEMENTED
 │   ├── assay-metrics/           # IMPLEMENTED
 │   ├── assay-lm/                # IMPLEMENTED
-│   ├── assay-opt/               # planned
+│   ├── assay-opt/               # IMPLEMENTED
 │   ├── assay-cli/               # planned
 │   └── assay-ffi/               # planned
 ├── python/assay_opt/            # planned ctypes wrapper
@@ -148,34 +148,97 @@ Known limits in Phase 2:
 - Anthropic/Gemini request mapping is basic (system prompt joined, roles mapped, no tool/vision
   blocks); `seed` is sent to OpenAI-compatible and Gemini, not Anthropic.
 - The live layer enforces one request at a time per layer instance and uses a mutex for its
-  limiter; parallel scheduling arrives with `assay-opt`'s evaluator.
+  limiter; `assay-opt`'s evaluator schedules bounded workers, but no live optimizer run is part
+  of CI yet.
 - TLS is Blood's pre-alpha, unaudited stack from `pkg/tls`/`pkg/http`. Do not use it in
   production.
-- `runs`, `trials`, and `pareto_entries` helpers exist, but no optimizer uses them yet.
+- `runs`, `trials`, and `pareto_entries` helpers are used by Phase 3 optimizers for
+  checkpoint/resume and the GEPA frontier.
 - The default pricing table contains reference list prices; pass your own table or update it
   when prices change.
 
 Gate: `blood check`, `blood test` (30 tests total), and `blood lint` pass (exit 0; only
 advice-level findings remain).
 
-### Phase 3: `assay-opt` - next
+### Phase 3: `assay-opt` - implemented, offline-tested, refinements possible
 
-- Bounded-concurrency `Evaluator` using `std.tasks` with progress callbacks, mean score, pass
-  rate, latency p50/p95/p99, cache hit rate, tokens, and USD cost.
-- `BootstrapFewShot` and `BootstrapRS`: teacher/student rollouts, trace-verified demos, seeded
-  candidate subsets over validation.
-- `MIPROv2`: bootstrapped demo sets, grounded instruction proposal, and a pure-Blood TPE
-  optimizer over instruction and demo choices with minibatches and full validation checkpoints.
-- `GEPA`: per-example Pareto frontier, parent sampling, minibatch reflection on failed
-  trajectories and metric feedback, instruction mutation, lineage tracking, and budgets
-  (`max_metric_calls`, `max_usd`, `max_generations`).
-- `SIMBA`: high-variance minibatch mining, winning-rollout demos, and introspective rule
-  synthesis from wins versus failures.
-- SQLite checkpoint/resume wiring through `assay.lm`'s run store.
-- Offline deterministic tests proving each optimizer improves validation score on synthetic
-  tasks, with fixed seeds.
+`assay-opt` (`packages/assay-opt`, namespace `assay.opt`, deps `assay.core`, `assay.metrics`,
+`assay.lm`; caps are the union of its dependencies: `Clock`, `Env`, `Fs`, `Net`, `Process`,
+`Random`, `Scheduler`, `Stdio`):
 
-Gate: `blood check`, `blood test`, `blood lint`.
+- **Evaluator** (`evaluator.blood`): `evaluate` and `evaluate_with_progress` use
+  `std.tasks.for_n_bounded` with 1-64 workers, never more than the example count. LM and scorer
+  failures are captured as zero-score `ExampleResult` errors; result order is preserved.
+  `EvalSummary` reports mean score, pass rate, nearest-rank latency p50/p95/p99, cache hit rate
+  (cached prompt tokens / prompt tokens), prompt/completion/cached tokens, USD cost, and errors.
+  Progress callbacks run on the caller thread after each result in a worker-sized batch.
+- **Scorer** (`types.blood`): `shareable service Scorer`; `Scorer.Metric` wraps pure metrics and
+  `llm_judge`; `Scorer.MetricExec` adds `std.sys.Process` for `exec`. `assay.core.LmClient`
+  and `ToolRunner` were marked `shareable` so bounded workers can call them.
+- **BootstrapFewShot and BootstrapRS** (`bootstrap.blood`): teacher rollout with labeled seed
+  demos and trace-verified demos, then seeded candidate demo subsets over validation. Both
+  persist runs and trials and reload the saved program/trial history on resume.
+- **MIPROv2** (`mipro.blood`): grounded instruction proposals with deterministic dedupe,
+  bootstrapped/labeled and seeded demo sets, pure-Blood categorical TPE over instruction and
+  demo-set choices (median good/bad split, smoothed good/bad ratios, random untried fallback),
+  minibatch trials, full-validation checkpoints on an interval, the final trial, the first
+  trial, or a new best minibatch, plus checkpoint/resume that skips evaluated trials and can
+  extend `max_trials`. Trial and lineage `score` values are minibatch scores; `best_score`
+  and `validation` are computed from full validation, while `program.history` records the
+  baseline, full-validation checkpoint scores, and the final validation score.
+- **GEPA** (`gepa.blood`): per-example Pareto frontier stored in `pareto_entries`; parent
+  sampled from the frontier owner of a seeded validation example; reflection on failed results
+  from the parent minibatch with deterministic correction fallback; full-validation candidate
+  evaluation; per-example frontier updates only on strict score improvement; lineage parent
+  ids; budgets `max_metric_calls` (all evaluated examples, baseline clamped if the budget is
+  below validation length), `max_usd` (checked between calls, not reserved up front: baseline
+  runs before the first check, reflection can cross the limit before stopping, and a candidate
+  evaluation can cross it after the pre-evaluation check), and `max_generations`;
+  checkpoint/resume restores candidates, frontier, lineage, RNG state, budget counters, trials,
+  and generation index.
+- **SIMBA** (`simba.blood`): seeded minibatches from train (or validation when train is
+  empty), baseline versus seed-labeled-demo rollouts, mean absolute per-example score
+  difference as batch variance, top-half high-variance batches, demos mined from passing seed
+  rollouts where the baseline failed, rule synthesis from wins/failures, validation of rule,
+  demo, combined, and seeded demo-variant candidates, and checkpoint/resume that restores
+  mined state and extends the candidate list to `num_candidates`.
+- **Checkpoint/resume**: `runs` payloads hold JSON optimizer checkpoints, `trials` payloads
+  hold `TrialResult` JSON, and GEPA's `pareto_entries` payloads hold frontier entries.
+  `checkpoint_db: ""` disables persistence. These are separate SQL writes, not one
+  transaction, so a crash between writes can leave a trial row newer than its run checkpoint.
+  BootstrapFewShot/BootstrapRS resume rejects a corrupt saved program payload.
+- **Thirteen offline deterministic tests** (`opt_tests.blood`): summary/percentiles, progress
+  callbacks, `Scorer.Metric` with `llm_judge`, `Scorer.MetricExec` with `exec`, LM/scorer
+  failure capture, bounded concurrency, BootstrapFewShot and BootstrapRS with persistence and
+  resume, corrupt-checkpoint rejection, MIPROv2 with resume, GEPA frontier/lineage/resume and
+  all three budgets (including post-reflection USD stopping), and SIMBA winning demos/synthesis/
+  resume. On the synthetic ticket-classification task every optimizer improves validation from
+  0.5 to 1.0 with fixed seeds using a scripted LM and `MemFs`; CI needs no network or API keys.
+- Existing 30 tests still pass: 10 core, 8 metrics, 12 lm.
+
+Known limits in Phase 3:
+
+- Optimizers only optimize the first module of a multi-module program.
+- Reflection, proposal, and rule-synthesis helpers use deterministic fallback text when the
+  reflection LM fails or returns an unchanged instruction.
+- MIPROv2's TPE is deliberately small: categorical median split and smoothed good/bad ratios,
+  not a full density estimator; it falls back to a random untried pair when one exists.
+- GEPA reflects on a failed minibatch but evaluates candidates on full validation, so
+  `minibatch_size` does not cap evaluation cost; `max_usd` is soft between calls and baseline,
+  reflection, or candidate evaluation can cross it before the next check; baseline validation
+  is clamped when `max_metric_calls` is smaller than validation length.
+- SIMBA's variance is mean absolute score difference against seed-demo rollouts and it keeps
+  the top half of mined batches; synthesized candidates are not iterated after validation.
+- BootstrapFewShot/BootstrapRS resume reloads the saved program and trial history but reruns
+  the teacher rollout for any remaining configured candidates rather than restoring the full
+  demo pool; metric/cost totals on resume cover that invocation.
+- Optimizers have not been validated against live providers; tests use a scripted LM.
+- Checkpoint payloads contain per-candidate results with traces, so large runs make large
+  `runs` rows.
+- Progress callbacks run after worker-sized batches complete, not from worker threads.
+
+Gate: `blood check`, `blood test` (43 tests total), and `blood lint` pass (exit 0; only
+advice-level findings remain).
 
 ### Phase 4: `assay-cli`, TUI, `assay-ffi`, Python wrapper - planned
 

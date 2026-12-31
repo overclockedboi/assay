@@ -34,10 +34,12 @@ revoke it first.
 
 - `assay.core` performs no network, file, or process I/O. It parses untrusted model output and
   dataset text, so crashes or incorrect parsing from hostile input are in scope.
-- Planned LM providers, caches, the CLI, the C ABI boundary, and the Python wrapper will have
-  more relevant attack surface. Reports about those parts will be most useful once they land.
-- If TLS support is added through Blood's `http.tls`, note that Blood marks it as unaudited and
-  not for production use. That limitation belongs in the report context.
+- `assay.lm` (HTTP providers, cache/run store), `assay.opt` (evaluator and optimizers), the
+  planned CLI, the C ABI boundary, and the planned Python wrapper have more relevant attack
+  surface. CI tests these offline; reports about live provider, SQLite, or checkpoint handling
+  are in scope.
+- TLS support uses Blood's `pkg/tls` stack through `pkg/http`. Blood marks it as pre-alpha and
+  unaudited, not for production use. That limitation belongs in the report context.
 - Model prompts, tool calls, and `exec_metric` commands can run arbitrary user-supplied
   operations by design. Reports should show a boundary escape, not expected behavior of a
   command the user configured.

@@ -1,0 +1,229 @@
+/// Bounded-concurrency evaluation over `std.tasks` with progress reporting.
+namespace assay.opt
+
+fn zero_summary() -> EvalSummary {
+    EvalSummary {
+        count: 0,
+        mean_score: 0.0,
+        pass_rate: 0.0,
+        latency_p50_ms: 0.0,
+        latency_p95_ms: 0.0,
+        latency_p99_ms: 0.0,
+        cache_hit_rate: 0.0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        cost_usd: 0.0,
+        errors: 0,
+    }
+}
+
+/// Nearest-rank percentile over latency values in milliseconds. Returns 0 for an empty list.
+pub fn percentile_ms(values: Vec<f64>, p: u64) -> f64 {
+    let n = values.len()
+    if n == 0 {
+        return 0.0
+    }
+    let sorted = Vec.new<f64>()
+    for v in values {
+        sorted.push(v)
+    }
+    for i in 1..n {
+        let key = sorted[i]
+        let j = i
+        while j > 0 && sorted[j - 1] > key {
+            sorted[j] = sorted[j - 1]
+            sorted[j - 1] = key
+            j -= 1
+        }
+    }
+    let pct = std.num.clamp(p, 1, 100)
+    let rank = (pct * n + 99) / 100
+    let idx = if rank == 0 { 0 } else if rank > n { n - 1 } else { rank - 1 }
+    sorted[idx]
+}
+
+/// Aggregate per-example results. `cache_hit_rate` is cached prompt tokens divided by
+/// prompt tokens, clamped to 1.0.
+pub fn summarize(results: Vec<ExampleResult>) -> EvalSummary {
+    let n = results.len()
+    if n == 0 {
+        return zero_summary()
+    }
+    let scores = 0.0
+    let passed: u64 = 0
+    let errors: u64 = 0
+    let prompt_tokens: u64 = 0
+    let completion_tokens: u64 = 0
+    let cached_tokens: u64 = 0
+    let cost_usd: f64 = 0.0
+    let latencies = Vec.new<f64>()
+    for r in results.clone() {
+        scores += r.score
+        if r.passed {
+            passed += 1
+        }
+        if !r.error.is_empty() {
+            errors += 1
+        }
+        latencies.push(r.latency_ms)
+        prompt_tokens += r.usage.prompt_tokens
+        completion_tokens += r.usage.completion_tokens
+        cached_tokens += r.usage.cached_tokens
+        cost_usd += r.usage.cost_usd
+    }
+    let nf = n.to_f64()
+    let cache_hit_rate = if prompt_tokens == 0 {
+        0.0
+    } else {
+        std.num.clamp(cached_tokens.to_f64() / prompt_tokens.to_f64(), 0.0, 1.0)
+    }
+    EvalSummary {
+        count: n,
+        mean_score: scores / nf,
+        pass_rate: passed.to_f64() / nf,
+        latency_p50_ms: percentile_ms(latencies.clone(), 50),
+        latency_p95_ms: percentile_ms(latencies.clone(), 95),
+        latency_p99_ms: percentile_ms(latencies, 99),
+        cache_hit_rate: cache_hit_rate,
+        prompt_tokens: prompt_tokens,
+        completion_tokens: completion_tokens,
+        cached_tokens: cached_tokens,
+        cost_usd: cost_usd,
+        errors: errors,
+    }
+}
+
+fn failed_result(example: assay.core.Example, error: str, trace: Vec<assay.core.Prediction>, elapsed_ms: f64) -> ExampleResult {
+    ExampleResult {
+        example_id: example.id.clone(),
+        score: 0.0,
+        passed: false,
+        feedback: error.clone(),
+        latency_ms: elapsed_ms,
+        usage: assay.core.zero_usage(),
+        outputs: Map.new<str, std.json.Value>(),
+        parse_ok: false,
+        error: error.clone(),
+        trace: trace.clone(),
+    }
+}
+
+fn evaluate_one(
+    spec: assay.core.ProgramSpec,
+    program: assay.core.CompiledProgram,
+    example: assay.core.Example,
+) -> ExampleResult needs { assay.core.LmClient, assay.core.ToolRunner, Scorer } {
+    let t0 = std.perf.now_ns()
+    let run_res: Result<assay.core.RunResult, assay.core.LmError> = try assay.core.run_program(spec, program, example.inputs.clone())
+    match run_res {
+        .Ok(run) => {
+            let trace_json = std.json.encode(run.steps)
+            let scored: Result<assay.core.MetricResult, ScoreError> = try Scorer.score(example.clone(), run.outputs.clone(), trace_json)
+            let t1 = std.perf.now_ns()
+            let elapsed = (t1.to_f64() - t0.to_f64()) / 1_000_000.0
+            match scored {
+                .Ok(metric) => {
+                    let usage = assay.core.Usage {
+                        prompt_tokens: run.usage.prompt_tokens,
+                        completion_tokens: run.usage.completion_tokens,
+                        cached_tokens: run.usage.cached_tokens,
+                        latency_ms: elapsed,
+                        cost_usd: run.usage.cost_usd,
+                    }
+                    let parse_ok = if run.steps.len() == 0 { true } else { run.steps[run.steps.len() - 1].parse_ok }
+                    ExampleResult {
+                        example_id: example.id.clone(),
+                        score: std.num.clamp(metric.score, 0.0, 1.0),
+                        passed: metric.passed,
+                        feedback: metric.feedback ?? "",
+                        latency_ms: elapsed,
+                        usage: usage,
+                        outputs: run.outputs.clone(),
+                        parse_ok: parse_ok,
+                        error: "",
+                        trace: run.steps,
+                    }
+                },
+                .Err(err) => failed_result(example.clone(), "scorer: ${err.message}", run.steps, elapsed),
+            }
+        },
+        .Err(err) => {
+            let t1 = std.perf.now_ns()
+            let elapsed = (t1.to_f64() - t0.to_f64()) / 1_000_000.0
+            failed_result(example.clone(), "lm: ${assay.core.error_text(err)}", Vec.new<assay.core.Prediction>(), elapsed)
+        },
+    }
+}
+
+/// Clamp a requested concurrency to the supported range: 1 worker up to 64 workers,
+/// and no more workers than examples.
+pub fn worker_count(max_concurrency: u64, example_count: u64) -> u64 {
+    if example_count == 0 {
+        return 1
+    }
+    let requested = if max_concurrency == 0 { 1 } else if max_concurrency > 64 { 64 } else { max_concurrency }
+    if requested > example_count { example_count } else { requested }
+}
+
+/// Evaluate a compiled program on examples with bounded concurrency. Per-example LM and
+/// scorer failures are captured as zero-score results with an error message; they do not
+/// abort the evaluation. Results keep input order.
+pub fn evaluate(
+    spec: assay.core.ProgramSpec,
+    program: assay.core.CompiledProgram,
+    examples: Vec<assay.core.Example>,
+    max_concurrency: u64,
+) -> EvalReport needs { assay.core.LmClient, assay.core.ToolRunner, Scorer, std.tasks.Tasks } {
+    let count = examples.len()
+    if count == 0 {
+        return EvalReport { summary: zero_summary(), results: Vec.new<ExampleResult>() }
+    }
+    let workers = worker_count(max_concurrency, count)
+    let results = std.tasks.for_n_bounded<ExampleResult>(count, workers, { i =>
+        let example = examples[i].clone()
+        evaluate_one(spec.clone(), program.clone(), example)
+    })
+    let summary = summarize(results.clone())
+    EvalReport { summary: summary, results: results }
+}
+
+/// Evaluate with progress callbacks. Examples run in batches of `max_concurrency` (clamped
+/// to 1..64) through `std.tasks`, so concurrency stays bounded and progress callbacks run
+/// on the caller thread after each completed example in a batch. The callback receives
+/// `(completed, total, mean_score_so_far)`.
+pub fn evaluate_with_progress(
+    spec: assay.core.ProgramSpec,
+    program: assay.core.CompiledProgram,
+    examples: Vec<assay.core.Example>,
+    max_concurrency: u64,
+    on_progress: (u64, u64, f64) -> (),
+) -> EvalReport needs { assay.core.LmClient, assay.core.ToolRunner, Scorer, std.tasks.Tasks } {
+    let total = examples.len()
+    if total == 0 {
+        return EvalReport { summary: zero_summary(), results: Vec.new<ExampleResult>() }
+    }
+    let workers = worker_count(max_concurrency, total)
+    let all_results = Vec.new<ExampleResult>()
+    let completed: u64 = 0
+    let score_sum = 0.0
+    let offset: u64 = 0
+    while offset < total {
+        let end = std.num.min(offset + workers, total)
+        let batch = Vec.new<assay.core.Example>()
+        for i in offset..end {
+            batch.push(examples[i].clone())
+        }
+        let report = evaluate(spec.clone(), program.clone(), batch, workers)
+        for r in report.results {
+            completed += 1
+            score_sum += r.score
+            let mean = if completed == 0 { 0.0 } else { score_sum / completed.to_f64() }
+            on_progress(completed, total, mean)
+            all_results.push(r.clone())
+        }
+        offset = end
+    }
+    let summary = summarize(all_results.clone())
+    EvalReport { summary: summary, results: all_results }
+}

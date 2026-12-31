@@ -1,0 +1,856 @@
+namespace assay.opt
+
+fn make_lm_config() -> assay.core.LmConfig {
+    assay.core.LmConfig {
+        provider: "openai",
+        model: "scripted",
+        base_url: "",
+        temperature: 0.0,
+        max_concurrency: 4,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        cache_db: "",
+        api_key_env: "",
+    }
+}
+
+fn make_spec() -> assay.core.ProgramSpec {
+    let inputs = Vec.new<assay.core.FieldSpec>()
+    inputs.push(assay.core.FieldSpec {
+        name: "ticket",
+        field_type: .String,
+        desc: "Customer ticket text",
+        required: true,
+        default_value: Option.None,
+    })
+    let outputs = Vec.new<assay.core.FieldSpec>()
+    outputs.push(assay.core.FieldSpec {
+        name: "department",
+        field_type: .Enum { values: ["billing", "technical"] },
+        desc: "Target team",
+        required: true,
+        default_value: Option.None,
+    })
+    let modules = Vec.new<assay.core.ModuleSpec>()
+    modules.push(assay.core.ModuleSpec {
+        id: "classify",
+        kind: "predict",
+        instruction: "Classify the customer ticket.",
+        inputs: inputs,
+        outputs: outputs,
+        bindings: Vec.new<assay.core.Binding>(),
+        tools: Vec.new<assay.core.ToolSpec>(),
+        max_steps: 0,
+    })
+    assay.core.ProgramSpec {
+        name: "ticket-router",
+        adapter: .Xml,
+        lm: make_lm_config(),
+        reflection_lm: Option.None,
+        modules: modules,
+    }
+}
+
+fn make_example(id: str, ticket: str, department: str) -> assay.core.Example {
+    let inputs = Map.new<str, std.json.Value>()
+    inputs.insert("ticket", std.json.Value.Str { value: ticket.clone() })
+    let expected = Map.new<str, std.json.Value>()
+    expected.insert("department", std.json.Value.Str { value: department.clone() })
+    assay.core.Example {
+        id: id.clone(),
+        inputs: inputs,
+        expected: expected,
+        metadata: Map.new<str, str>(),
+    }
+}
+
+fn train_examples() -> Vec<assay.core.Example> {
+    let out = Vec.new<assay.core.Example>()
+    out.push(make_example("tr1", "Refund my invoice", "billing"))
+    out.push(make_example("tr2", "App crashes on login", "technical"))
+    out.push(make_example("tr3", "Wrong charge on my card", "billing"))
+    out.push(make_example("tr4", "Cannot login to dashboard", "technical"))
+    out.push(make_example("tr5", "Please fix my billing statement", "billing"))
+    out.push(make_example("tr6", "The site is frozen with a bug", "technical"))
+    out
+}
+
+fn val_examples() -> Vec<assay.core.Example> {
+    let out = Vec.new<assay.core.Example>()
+    out.push(make_example("va1", "Please refund my invoice", "billing"))
+    out.push(make_example("va2", "The app has a login bug", "technical"))
+    out.push(make_example("va3", "I see a wrong charge", "billing"))
+    out.push(make_example("va4", "Dashboard crashes with an error", "technical"))
+    out
+}
+
+fn contains_any(text: str, words: Vec<str>) -> bool {
+    for word in words {
+        if text.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+fn xml_field(text: str, name: str) -> str {
+    let open = "<$name>"
+    let close = "</$name>"
+    let start = try { text.find(open)? } catch { std.NotFound { .. } => return "" }
+    let after = start + open.len()
+    let end = try { text.find_from(close, after)? } catch { std.NotFound { .. } => return "" }
+    if end <= after {
+        return ""
+    }
+    text[after..end].clone()
+}
+
+/// Deterministic offline LM. It uses a rule when the instruction contains one, uses
+/// labeled demonstrations for the class they show, and otherwise guesses "technical".
+/// Reflection prompts return a rule-bearing improved instruction.
+layer ScriptedLm: assay.core.LmClient {
+    fn complete(req: assay.core.LmRequest) -> assay.core.LmResponse fails { assay.core.LmError } {
+        let sys = ""
+        let last_user = ""
+        for m in req.messages.clone() {
+            if m.role == "system" {
+                sys = m.content.clone()
+            }
+            if m.role == "user" {
+                last_user = m.content.clone()
+            }
+        }
+        let sys_lower = std.text.ascii_lower_str(sys.clone())
+        if sys_lower.contains("rewrite the instruction") || sys_lower.contains("propose a new instruction") || sys_lower.contains("synthesize rules") {
+            let text = if sys_lower.contains("synthesize rules") {
+                "Synthesize these rules: classify billing for invoices, refunds, charges, and cards; classify technical for crashes, login failures, bugs, and errors. Apply the rules to every ticket."
+            } else {
+                "Classify billing for invoices, refunds, charges, and cards; classify technical for crashes, login failures, bugs, and errors. Follow the labeled examples."
+            }
+            return assay.core.LmResponse {
+                text: text.clone(),
+                usage: assay.core.Usage { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.001 },
+            }
+        }
+        let ticket = std.text.ascii_lower_str(xml_field(last_user, "ticket"))
+        let correct = if contains_any(ticket.clone(), ["invoice", "refund", "charge", "billing", "card"]) {
+            "billing"
+        } else if contains_any(ticket.clone(), ["crash", "login", "bug", "frozen", "error", "site"]) {
+            "technical"
+        } else {
+            "other"
+        }
+        let strong_rule = sys_lower.contains("billing for invoices") && sys_lower.contains("technical for crashes")
+        let billing_demo = false
+        let technical_demo = false
+        for m in req.messages.clone() {
+            if m.role == "assistant" {
+                let c = std.text.ascii_lower_str(m.content.clone())
+                if c.contains("<department>billing</department>") {
+                    billing_demo = true
+                }
+                if c.contains("<department>technical</department>") {
+                    technical_demo = true
+                }
+            }
+        }
+        let label = if strong_rule {
+            correct.clone()
+        } else if correct == "billing" && billing_demo {
+            "billing"
+        } else if correct == "technical" && technical_demo {
+            "technical"
+        } else {
+            "technical"
+        }
+        assay.core.LmResponse {
+            text: "<department>$label</department>",
+            usage: assay.core.Usage { prompt_tokens: 20, completion_tokens: 4, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.001 },
+        }
+    }
+}
+
+layer TicketScorer: Scorer {
+    fn score(
+        example: assay.core.Example,
+        prediction: Map<str, std.json.Value>,
+        trace_json: str,
+    ) -> assay.core.MetricResult fails { ScoreError } {
+        let _ = trace_json
+        let want = match example.expected.get_view("department") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => "",
+            },
+            .None => "",
+        }
+        let got = match prediction.get_view("department") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => "",
+            },
+            .None => "",
+        }
+        let ok = std.text.eq_ignore_ascii_case(want.clone(), got.clone())
+        let feedback = if ok { "correct" } else { "expected '$want', got '$got'" }
+        assay.core.MetricResult {
+            score: if ok { 1.0 } else { 0.0 },
+            passed: ok,
+            feedback: Option.Some(feedback),
+        }
+    }
+}
+
+layer FailingScorer: Scorer {
+    fn score(
+        example: assay.core.Example,
+        prediction: Map<str, std.json.Value>,
+        trace_json: str,
+    ) -> assay.core.MetricResult fails { ScoreError } {
+        let _ = example
+        let _ = prediction
+        let _ = trace_json
+        fail ScoreError { message: "scorer down" }
+    }
+}
+
+layer FailingLm: assay.core.LmClient {
+    fn complete(req: assay.core.LmRequest) -> assay.core.LmResponse fails { assay.core.LmError } {
+        let _ = req
+        fail assay.core.LmError.Network { message: "lm down" }
+    }
+}
+
+layer JudgeLm: assay.core.LmClient {
+    fn complete(req: assay.core.LmRequest) -> assay.core.LmResponse fails { assay.core.LmError } {
+        let sys = ""
+        for m in req.messages.clone() {
+            if m.role == "system" {
+                sys = m.content.clone()
+            }
+        }
+        if std.text.ascii_lower_str(sys).contains("strict evaluator") {
+            return assay.core.LmResponse {
+                text: "{\"score\": 0.9, \"feedback\": \"judged\"}",
+                usage: assay.core.Usage { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.001 },
+            }
+        }
+        assay.core.LmResponse {
+            text: "<department>technical</department>",
+            usage: assay.core.Usage { prompt_tokens: 20, completion_tokens: 4, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.001 },
+        }
+    }
+}
+
+fn sample_result(id: str, score: f64, latency: f64, prompt: u64, cached: u64, cost: f64, error: str) -> ExampleResult {
+    ExampleResult {
+        example_id: id.clone(),
+        score: score,
+        passed: score >= 0.5,
+        feedback: "",
+        latency_ms: latency,
+        usage: assay.core.Usage {
+            prompt_tokens: prompt,
+            completion_tokens: prompt / 2,
+            cached_tokens: cached,
+            latency_ms: latency,
+            cost_usd: cost,
+        },
+        outputs: Map.new<str, std.json.Value>(),
+        parse_ok: error.is_empty(),
+        error: error.clone(),
+        trace: Vec.new<assay.core.Prediction>(),
+    }
+}
+
+test "summary percentiles cache hit rate and errors" {
+    assert percentile_ms(Vec.new<f64>(), 50) == 0.0
+    let values = Vec.new<f64>()
+    values.push(40.0)
+    values.push(10.0)
+    values.push(30.0)
+    values.push(20.0)
+    assert percentile_ms(values.clone(), 50) == 20.0
+    assert percentile_ms(values.clone(), 95) == 40.0
+    assert percentile_ms(values, 99) == 40.0
+
+    let results = Vec.new<ExampleResult>()
+    results.push(sample_result("a", 1.0, 10.0, 10, 4, 0.25, ""))
+    results.push(sample_result("b", 0.0, 20.0, 10, 2, 0.50, "boom"))
+    results.push(sample_result("c", 1.0, 30.0, 10, 4, 0.75, ""))
+    results.push(sample_result("d", 0.0, 40.0, 10, 0, 1.00, ""))
+    let summary = summarize(results)
+    assert summary.count == 4
+    assert summary.mean_score == 0.5
+    assert summary.pass_rate == 0.5
+    assert summary.errors == 1
+    assert summary.latency_p50_ms == 20.0
+    assert summary.latency_p95_ms == 40.0
+    assert summary.latency_p99_ms == 40.0
+    assert summary.prompt_tokens == 40 && summary.completion_tokens == 20 && summary.cached_tokens == 10
+    assert summary.cache_hit_rate == 0.25
+    assert summary.cost_usd == 2.5
+}
+
+test "evaluator runs baseline and reports progress" {
+    let spec = make_spec()
+    let baseline = assay.core.baseline_program(spec.clone())
+    let val = val_examples()
+    let callbacks = std.sync.Atomic.new<u64>(0)
+    let last_done = std.sync.Atomic.new<u64>(0)
+    let report = provide { std.tasks.PoolTasks, ScriptedLm, TicketScorer, assay.core.ToolRunner.Disabled } {
+        evaluate_with_progress(spec.clone(), baseline.clone(), val.clone(), 2, { done, total, mean =>
+            let _ = mean
+            let _ = callbacks.fetch_add(1, std.sync.Ordering.Relaxed)
+            let _ = last_done.store(done, std.sync.Ordering.Relaxed)
+            let _ = total
+        })
+    }
+    assert report.summary.count == 4
+    assert report.summary.mean_score == 0.5
+    assert report.summary.pass_rate == 0.5
+    assert report.summary.prompt_tokens == 80
+    assert report.summary.completion_tokens == 16
+    assert report.summary.cost_usd == 0.004
+    assert report.results.len() == 4
+    assert report.results[0].example_id == "va1"
+    assert report.results[0].score == 0.0
+    assert report.results[1].score == 1.0
+    assert callbacks.load(std.sync.Ordering.Relaxed) == 4
+    assert last_done.load(std.sync.Ordering.Relaxed) == 4
+}
+
+test "Scorer.Metric wraps assay.metrics pure metrics" {
+    let spec = make_spec()
+    let baseline = assay.core.baseline_program(spec.clone())
+    let val = val_examples()
+    let cfg = assay.metrics.parse_metric_config("exact_match:field=department,expected_field=department,ignore_case=true")?
+    let report = provide { std.tasks.PoolTasks, ScriptedLm, Scorer.Metric(cfg, make_lm_config()), assay.core.ToolRunner.Disabled } {
+        evaluate(spec.clone(), baseline.clone(), val.clone(), 2)
+    }
+    assert report.summary.count == 4
+    assert report.summary.mean_score == 0.5
+}
+
+@derive(Copy)
+struct ConcurrencyState {
+    active: u64
+    max_active: u64
+    calls: u64
+}
+
+layer CountingLm(move stats: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>): assay.core.LmClient needs { std.tasks.Tasks } {
+    fn complete(req: assay.core.LmRequest) -> assay.core.LmResponse fails { assay.core.LmError } {
+        let _ = req
+        let _ = std.sync.Shared.with_mutex(stats, |mut st: ConcurrencyState| -> u64 {
+            st.active += 1
+            st.calls += 1
+            if st.active > st.max_active {
+                st.max_active = st.active
+            }
+            st.active
+        })
+        let slept: bool = try {
+            std.tasks.sleep(std.time.millis(25))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false,
+        }
+        let _ = slept
+        let _ = std.sync.Shared.with_mutex(stats, |mut st: ConcurrencyState| -> u64 {
+            st.active -= 1
+            st.active
+        })
+        assay.core.LmResponse {
+            text: "<department>technical</department>",
+            usage: assay.core.Usage { prompt_tokens: 5, completion_tokens: 2, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+}
+
+test "evaluator bounds concurrency" {
+    let spec = make_spec()
+    let baseline = assay.core.baseline_program(spec.clone())
+    let val = val_examples()
+
+    let state2 = std.sync.Shared.new_mutex(ConcurrencyState { active: 0, max_active: 0, calls: 0 })
+    let observer2 = std.sync.Shared.share(state2)
+    provide { std.tasks.PoolTasks, CountingLm(move observer2), TicketScorer, assay.core.ToolRunner.Disabled } {
+        let report = evaluate(spec.clone(), baseline.clone(), val.clone(), 2)
+        assert report.summary.count == 4
+    }
+    let observed2 = std.sync.Shared.with_mutex(state2, |mut st: ConcurrencyState| -> (u64, u64) {
+        (st.max_active, st.calls)
+    })
+    std.sync.Shared.release_mutex(move state2)
+    assert observed2.1 == 4
+    assert observed2.0 == 2
+
+    let state1 = std.sync.Shared.new_mutex(ConcurrencyState { active: 0, max_active: 0, calls: 0 })
+    let observer1 = std.sync.Shared.share(state1)
+    provide { std.tasks.PoolTasks, CountingLm(move observer1), TicketScorer, assay.core.ToolRunner.Disabled } {
+        let report = evaluate(spec.clone(), baseline.clone(), val.clone(), 1)
+        assert report.summary.count == 4
+    }
+    let observed1 = std.sync.Shared.with_mutex(state1, |mut st: ConcurrencyState| -> u64 {
+        st.max_active
+    })
+    std.sync.Shared.release_mutex(move state1)
+    assert observed1 == 1
+}
+
+test "bootstrap few shot improves validation and persists run" {
+    let spec = make_spec()
+    let train = train_examples()
+    let val = val_examples()
+    let config = BootstrapFewShotConfig {
+        max_bootstrapped_demos: 4,
+        max_labeled_demos: 2,
+        max_candidates: 3,
+        metric_threshold: 0.5,
+        seed: 7,
+        max_concurrency: 2,
+        checkpoint_db: "/assay/opt/bfs.db",
+        run_id: "bfs-run",
+        resume: false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, ScriptedLm, TicketScorer, assay.core.ToolRunner.Disabled } {
+        let result = bootstrap_few_shot(spec.clone(), train.clone(), val.clone(), config)?
+        assert result.baseline_score == 0.5
+        assert result.best_score == 1.0
+        assert result.validation.summary.mean_score == 1.0
+        assert result.program.optimizer == "bootstrap_few_shot"
+        assert result.trials.len() == 3
+        assert result.lineage.len() == 4
+        let run = assay.lm.load_run("/assay/opt/bfs.db", "bfs-run")?
+        match run {
+            .Some(record) => {
+                assert record.optimizer == "bootstrap_few_shot"
+                assert record.best_score == 1.0
+            },
+            .None => assert false,
+        }
+        let stored = assay.lm.load_trials("/assay/opt/bfs.db", "bfs-run")?
+        assert stored.len() == 3
+        let resume_config = BootstrapFewShotConfig {
+            max_bootstrapped_demos: 4,
+            max_labeled_demos: 2,
+            max_candidates: 5,
+            metric_threshold: 0.5,
+            seed: 7,
+            max_concurrency: 2,
+            checkpoint_db: "/assay/opt/bfs.db",
+            run_id: "bfs-run",
+            resume: true,
+        }
+        let resumed = bootstrap_few_shot(spec.clone(), train.clone(), val.clone(), resume_config)?
+        assert resumed.resumed
+        assert resumed.trials.len() == 5
+        assert resumed.trials[4].trial_index == 4
+        assert resumed.best_score == 1.0
+        assert resumed.validation.summary.mean_score == 1.0
+        let after = assay.lm.load_trials("/assay/opt/bfs.db", "bfs-run")?
+        assert after.len() == 5
+    }
+}
+
+test "bootstrap random search improves validation and persists run" {
+    let spec = make_spec()
+    let train = train_examples()
+    let val = val_examples()
+    let config = BootstrapRSConfig {
+        max_bootstrapped_demos: 4,
+        max_labeled_demos: 2,
+        max_demos: 4,
+        num_trials: 8,
+        metric_threshold: 0.5,
+        seed: 11,
+        max_concurrency: 2,
+        checkpoint_db: "/assay/opt/brs.db",
+        run_id: "brs-run",
+        resume: false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, ScriptedLm, TicketScorer, assay.core.ToolRunner.Disabled } {
+        let result = bootstrap_random_search(spec.clone(), train.clone(), val.clone(), config)?
+        assert result.baseline_score == 0.5
+        assert result.best_score == 1.0
+        assert result.validation.summary.mean_score == 1.0
+        assert result.program.optimizer == "bootstrap_random_search"
+        assert result.trials.len() == 8
+        let run = assay.lm.load_run("/assay/opt/brs.db", "brs-run")?
+        match run {
+            .Some(record) => {
+                assert record.optimizer == "bootstrap_random_search"
+                assert record.best_score == 1.0
+            },
+            .None => assert false,
+        }
+        let stored = assay.lm.load_trials("/assay/opt/brs.db", "brs-run")?
+        assert stored.len() == 8
+        let resume_config = BootstrapRSConfig {
+            max_bootstrapped_demos: 4,
+            max_labeled_demos: 2,
+            max_demos: 4,
+            num_trials: 10,
+            metric_threshold: 0.5,
+            seed: 11,
+            max_concurrency: 2,
+            checkpoint_db: "/assay/opt/brs.db",
+            run_id: "brs-run",
+            resume: true,
+        }
+        let resumed = bootstrap_random_search(spec.clone(), train.clone(), val.clone(), resume_config)?
+        assert resumed.resumed
+        assert resumed.trials.len() == 10
+        assert resumed.trials[9].trial_index == 9
+        assert resumed.best_score == 1.0
+        let after = assay.lm.load_trials("/assay/opt/brs.db", "brs-run")?
+        assert after.len() == 10
+    }
+}
+
+test "bootstrap resume rejects corrupt checkpoints" {
+    let spec = make_spec()
+    let train = train_examples()
+    let val = val_examples()
+    provide { std.tasks.PoolTasks, std.sys.MemFs, ScriptedLm, TicketScorer, assay.core.ToolRunner.Disabled } {
+        let record = assay.lm.RunRecord {
+            run_id: "bad-bootstrap",
+            program: "ticket-router",
+            optimizer: "bootstrap_few_shot",
+            baseline_score: 0.5,
+            best_score: 0.5,
+            payload: "not json",
+            created_ms: 1,
+            updated_ms: 1,
+        }
+        assay.lm.save_run("/assay/opt/bad-bootstrap.db", record)?
+        let config = BootstrapFewShotConfig {
+            max_bootstrapped_demos: 4,
+            max_labeled_demos: 2,
+            max_candidates: 1,
+            metric_threshold: 0.5,
+            seed: 7,
+            max_concurrency: 2,
+            checkpoint_db: "/assay/opt/bad-bootstrap.db",
+            run_id: "bad-bootstrap",
+            resume: true,
+        }
+        let code: u64 = try {
+            let _ = bootstrap_few_shot(spec.clone(), train.clone(), val.clone(), config)?
+            0
+        } catch {
+            OptError { message } => if message.contains("not a compiled program") { 1 } else { 2 },
+        }
+        assert code == 1
+    }
+}
+
+test "evaluator captures lm and scorer failures" {
+    let spec = make_spec()
+    let val = val_examples()
+    let one = Vec.new<assay.core.Example>()
+    one.push(val[0].clone())
+    provide { std.tasks.PoolTasks, ScriptedLm, FailingScorer, assay.core.ToolRunner.Disabled } {
+        let report = evaluate(spec.clone(), assay.core.baseline_program(spec.clone()), one.clone(), 2)
+        assert report.summary.errors == 1
+        assert report.summary.mean_score == 0.0
+        assert report.results.len() == 1
+        assert report.results[0].error.contains("scorer: scorer down")
+    }
+    provide { std.tasks.PoolTasks, FailingLm, TicketScorer, assay.core.ToolRunner.Disabled } {
+        let report = evaluate(spec.clone(), assay.core.baseline_program(spec.clone()), one.clone(), 2)
+        assert report.summary.errors == 1
+        assert report.summary.mean_score == 0.0
+        assert report.results.len() == 1
+        assert report.results[0].error.contains("lm:")
+    }
+}
+
+test "scorer layers support exec and llm judge metrics" {
+    let spec = make_spec()
+    let val = val_examples()
+    let one = Vec.new<assay.core.Example>()
+    one.push(val[0].clone())
+    let exec_cfg = assay.metrics.MetricConfig {
+        name: "exec",
+        command: "cat >/dev/null; printf '{\"score\": 0.75, \"feedback\": \"from script\"}'",
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host, ScriptedLm, Scorer.MetricExec(exec_cfg, make_lm_config()), assay.core.ToolRunner.Disabled } {
+        let report = evaluate(spec.clone(), assay.core.baseline_program(spec.clone()), one.clone(), 2)
+        assert report.results[0].score == 0.75
+        assert report.results[0].passed
+        assert report.results[0].feedback == "from script"
+    }
+    let judge_cfg = assay.metrics.parse_metric_config("llm_judge:field=department,rubric=Be+fair")?
+    provide { std.tasks.PoolTasks, JudgeLm, Scorer.Metric(judge_cfg, make_lm_config()), assay.core.ToolRunner.Disabled } {
+        let report = evaluate(spec.clone(), assay.core.baseline_program(spec.clone()), one.clone(), 2)
+        assert report.results[0].score == 0.9
+        assert report.results[0].passed
+        assert report.results[0].feedback == "judged"
+    }
+}
+
+test "mipro v2 improves validation and resumes from checkpoints" {
+    let spec = make_spec()
+    let train = train_examples()
+    let val = val_examples()
+    let config = MiproConfig {
+        num_instruction_candidates: 3,
+        num_demo_sets: 3,
+        max_trials: 8,
+        minibatch_size: 4,
+        checkpoint_every: 4,
+        threshold: 0.5,
+        seed: 17,
+        max_concurrency: 2,
+        checkpoint_db: "/assay/opt/mipro.db",
+        run_id: "mipro-run",
+        resume: false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, ScriptedLm, TicketScorer, assay.core.ToolRunner.Disabled } {
+        let first = mipro_v2(spec.clone(), train.clone(), val.clone(), config)?
+        assert first.baseline_score == 0.5
+        assert first.best_score == 1.0
+        assert first.validation.summary.mean_score == 1.0
+        assert first.program.optimizer == "mipro_v2"
+        assert first.trials.len() == 8
+        assert !first.resumed
+        let run = assay.lm.load_run("/assay/opt/mipro.db", "mipro-run")?
+        match run {
+            .Some(record) => assert record.optimizer == "mipro_v2" && record.best_score == 1.0,
+            .None => assert false,
+        }
+        let stored = assay.lm.load_trials("/assay/opt/mipro.db", "mipro-run")?
+        assert stored.len() == 8
+
+        let resume_config = MiproConfig {
+            num_instruction_candidates: 3,
+            num_demo_sets: 3,
+            max_trials: 10,
+            minibatch_size: 4,
+            checkpoint_every: 4,
+            threshold: 0.5,
+            seed: 17,
+            max_concurrency: 2,
+            checkpoint_db: "/assay/opt/mipro.db",
+            run_id: "mipro-run",
+            resume: true,
+        }
+        let resumed = mipro_v2(spec.clone(), train.clone(), val.clone(), resume_config)?
+        assert resumed.resumed
+        assert resumed.trials.len() == 10
+        assert resumed.trials[0].trial_index == 0
+        assert resumed.trials[9].trial_index == 9
+        assert resumed.best_score >= first.best_score
+        let after = assay.lm.load_trials("/assay/opt/mipro.db", "mipro-run")?
+        assert after.len() == 10
+    }
+}
+
+test "gepa improves validation with frontier lineage and resumes" {
+    let spec = make_spec()
+    let val = val_examples()
+    let config = GepaConfig {
+        max_metric_calls: 40,
+        max_usd: 0.0,
+        max_generations: 1,
+        minibatch_size: 2,
+        threshold: 0.5,
+        seed: 7,
+        max_concurrency: 2,
+        checkpoint_db: "/assay/opt/gepa.db",
+        run_id: "gepa-run",
+        resume: false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, ScriptedLm, TicketScorer, assay.core.ToolRunner.Disabled } {
+        let first = gepa(spec.clone(), val.clone(), config)?
+        assert first.baseline_score == 0.5
+        assert first.best_score == 1.0
+        assert first.generations == 1
+        assert first.trials.len() == 2
+        assert first.lineage.len() == 2
+        assert first.lineage[0].candidate_id == 0
+        match first.lineage[1].parent_id {
+            .Some(parent) => assert parent == 0,
+            .None => assert false,
+        }
+        assert first.program.optimizer == "gepa"
+        assert first.validation.summary.mean_score == 1.0
+        assert !first.resumed
+        let run = assay.lm.load_run("/assay/opt/gepa.db", "gepa-run")?
+        match run {
+            .Some(record) => assert record.optimizer == "gepa" && record.best_score == 1.0,
+            .None => assert false,
+        }
+        let frontier = assay.lm.load_pareto_entries("/assay/opt/gepa.db", "gepa-run")?
+        assert frontier.len() == 4
+        let stored = assay.lm.load_trials("/assay/opt/gepa.db", "gepa-run")?
+        assert stored.len() == 2
+
+        let resume_config = GepaConfig {
+            max_metric_calls: 40,
+            max_usd: 0.0,
+            max_generations: 2,
+            minibatch_size: 2,
+            threshold: 0.5,
+            seed: 7,
+            max_concurrency: 2,
+            checkpoint_db: "/assay/opt/gepa.db",
+            run_id: "gepa-run",
+            resume: true,
+        }
+        let resumed = gepa(spec.clone(), val.clone(), resume_config)?
+        assert resumed.resumed
+        assert resumed.generations == 2
+        assert resumed.trials.len() == 3
+        assert resumed.lineage.len() == 3
+        assert resumed.best_score >= first.best_score
+        let after = assay.lm.load_trials("/assay/opt/gepa.db", "gepa-run")?
+        assert after.len() == 3
+        let frontier_after = assay.lm.load_pareto_entries("/assay/opt/gepa.db", "gepa-run")?
+        assert frontier_after.len() == 4
+    }
+}
+
+test "gepa respects metric, usd, and generation budgets" {
+    let spec = make_spec()
+    let val = val_examples()
+    provide { std.tasks.PoolTasks, std.sys.MemFs, ScriptedLm, TicketScorer, assay.core.ToolRunner.Disabled } {
+        let metric_config = GepaConfig {
+            max_metric_calls: 6,
+            max_usd: 0.0,
+            max_generations: 5,
+            minibatch_size: 2,
+            threshold: 0.5,
+            seed: 7,
+            max_concurrency: 2,
+            checkpoint_db: "",
+            run_id: "gepa-budget-metric",
+            resume: false,
+        }
+        let metric_limited = gepa(spec.clone(), val.clone(), metric_config)?
+        assert metric_limited.generations == 0
+        assert metric_limited.trials.len() == 1
+        assert metric_limited.metric_calls == 4
+        assert metric_limited.best_score == 0.5
+
+        let usd_config = GepaConfig {
+            max_metric_calls: 0,
+            max_usd: 0.002,
+            max_generations: 5,
+            minibatch_size: 2,
+            threshold: 0.5,
+            seed: 7,
+            max_concurrency: 2,
+            checkpoint_db: "",
+            run_id: "gepa-budget-usd",
+            resume: false,
+        }
+        let usd_limited = gepa(spec.clone(), val.clone(), usd_config)?
+        assert usd_limited.generations == 0
+        assert usd_limited.trials.len() == 1
+        assert usd_limited.metric_calls == 4
+        assert usd_limited.cost_usd > 0.002
+
+        let reflection_config = GepaConfig {
+            max_metric_calls: 0,
+            max_usd: 0.0045,
+            max_generations: 5,
+            minibatch_size: 2,
+            threshold: 0.5,
+            seed: 7,
+            max_concurrency: 2,
+            checkpoint_db: "",
+            run_id: "gepa-budget-usd-reflection",
+            resume: false,
+        }
+        let reflection_limited = gepa(spec.clone(), val.clone(), reflection_config)?
+        assert reflection_limited.generations == 0
+        assert reflection_limited.trials.len() == 1
+        assert reflection_limited.metric_calls == 4
+        assert reflection_limited.cost_usd > 0.0045
+
+        let gen_config = GepaConfig {
+            max_metric_calls: 40,
+            max_usd: 0.0,
+            max_generations: 0,
+            minibatch_size: 2,
+            threshold: 0.5,
+            seed: 7,
+            max_concurrency: 2,
+            checkpoint_db: "",
+            run_id: "gepa-budget-gen",
+            resume: false,
+        }
+        let gen_limited = gepa(spec.clone(), val.clone(), gen_config)?
+        assert gen_limited.generations == 0
+        assert gen_limited.trials.len() == 1
+        assert gen_limited.metric_calls == 4
+    }
+}
+
+test "simba mines winning demos and rules and resumes candidates" {
+    let spec = make_spec()
+    let train = train_examples()
+    let val = val_examples()
+    let config = SimbaConfig {
+        num_minibatches: 6,
+        minibatch_size: 2,
+        max_demos: 3,
+        num_candidates: 3,
+        threshold: 0.5,
+        seed: 11,
+        max_concurrency: 2,
+        checkpoint_db: "/assay/opt/simba.db",
+        run_id: "simba-run",
+        resume: false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, ScriptedLm, TicketScorer, assay.core.ToolRunner.Disabled } {
+        let first = simba(spec.clone(), train.clone(), val.clone(), config)?
+        assert first.baseline_score == 0.5
+        assert first.best_score == 1.0
+        assert first.validation.summary.mean_score == 1.0
+        assert first.program.optimizer == "simba"
+        assert first.generations == 1
+        assert first.trials.len() == 4
+        assert first.lineage.len() == 4
+        let demo_trial_found = false
+        for trial in first.trials.clone() {
+            if trial.label == "winning_demos" && trial.demo_count > 0 {
+                demo_trial_found = true
+            }
+        }
+        assert demo_trial_found
+        assert !first.resumed
+        let run = assay.lm.load_run("/assay/opt/simba.db", "simba-run")?
+        match run {
+            .Some(record) => assert record.optimizer == "simba" && record.best_score == 1.0,
+            .None => assert false,
+        }
+        let stored = assay.lm.load_trials("/assay/opt/simba.db", "simba-run")?
+        assert stored.len() == 4
+
+        let resume_config = SimbaConfig {
+            num_minibatches: 6,
+            minibatch_size: 2,
+            max_demos: 3,
+            num_candidates: 5,
+            threshold: 0.5,
+            seed: 11,
+            max_concurrency: 2,
+            checkpoint_db: "/assay/opt/simba.db",
+            run_id: "simba-run",
+            resume: true,
+        }
+        let resumed = simba(spec.clone(), train.clone(), val.clone(), resume_config)?
+        assert resumed.resumed
+        assert resumed.generations == 1
+        assert resumed.trials.len() == 6
+        assert resumed.lineage.len() == 6
+        assert resumed.best_score >= first.best_score
+        assert resumed.validation.summary.mean_score == 1.0
+        let after = assay.lm.load_trials("/assay/opt/simba.db", "simba-run")?
+        assert after.len() == 6
+    }
+}

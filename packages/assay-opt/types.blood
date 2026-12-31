@@ -1,0 +1,240 @@
+/// Shared types for bounded-concurrency evaluation and prompt optimization.
+namespace assay.opt
+
+/// Error raised by optimizer setup or checkpoint persistence.
+@derive(Eq, Show, std.Json)
+pub struct OptError {
+    pub message: str
+}
+
+/// Error raised by a `Scorer` layer.
+@derive(Eq, Show, std.Json)
+pub struct ScoreError {
+    pub message: str
+}
+
+/// Scoring effect used by the evaluator and optimizers. Implement it directly,
+/// or wrap `assay.metrics` with `Scorer.Metric` / `Scorer.MetricExec`.
+pub shareable service Scorer {
+    fn score(
+        example: assay.core.Example,
+        prediction: Map<str, std.json.Value>,
+        trace_json: str,
+    ) -> assay.core.MetricResult fails { ScoreError }
+}
+
+fn score_with_metrics(
+    cfg: assay.metrics.MetricConfig,
+    judge: assay.core.LmConfig,
+    example: assay.core.Example,
+    prediction: Map<str, std.json.Value>,
+) -> assay.core.MetricResult needs { assay.core.LmClient } fails { ScoreError } {
+    if cfg.name == "exec" {
+        fail ScoreError { message: "exec metric needs Scorer.MetricExec (std.sys.Process)" }
+    }
+    if cfg.name == "llm_judge" {
+        let res: Result<assay.core.MetricResult, assay.core.LmError> = try assay.metrics.eval_llm_judge(cfg, example, prediction, judge)
+        match res {
+            .Ok(r) => r,
+            .Err(err) => fail ScoreError { message: assay.core.error_text(err) },
+        }
+    } else {
+        let res: Result<assay.core.MetricResult, assay.metrics.MetricError> = try assay.metrics.eval_metric(cfg, example, prediction)
+        match res {
+            .Ok(r) => r,
+            .Err(err) => fail ScoreError { message: err.message.clone() },
+        }
+    }
+}
+
+/// `Scorer` layer for pure metrics and `llm_judge` from `assay.metrics`.
+pub layer Scorer.Metric(
+    cfg: assay.metrics.MetricConfig,
+    judge: assay.core.LmConfig,
+): Scorer needs { assay.core.LmClient } {
+    fn score(
+        example: assay.core.Example,
+        prediction: Map<str, std.json.Value>,
+        trace_json: str,
+    ) -> assay.core.MetricResult fails { ScoreError } {
+        let _ = trace_json
+        score_with_metrics(cfg, judge, example, prediction)?
+    }
+}
+
+/// `Scorer` layer that also supports `exec` metrics. Needs `std.sys.Process`.
+pub layer Scorer.MetricExec(
+    cfg: assay.metrics.MetricConfig,
+    judge: assay.core.LmConfig,
+): Scorer needs { assay.core.LmClient, std.sys.Process } {
+    fn score(
+        example: assay.core.Example,
+        prediction: Map<str, std.json.Value>,
+        trace_json: str,
+    ) -> assay.core.MetricResult fails { ScoreError } {
+        if cfg.name == "exec" {
+            let res: Result<assay.core.MetricResult, assay.metrics.MetricError> = try assay.metrics.eval_exec_metric(cfg, example, prediction, trace_json)
+            match res {
+                .Ok(r) => r,
+                .Err(err) => fail ScoreError { message: err.message.clone() },
+            }
+        } else {
+            score_with_metrics(cfg, judge, example, prediction)?
+        }
+    }
+}
+
+/// One evaluated example: score, feedback, latency, usage, outputs, and trace.
+@derive(std.Json)
+pub struct ExampleResult {
+    pub example_id: str,
+    pub score: f64,
+    pub passed: bool,
+    pub feedback: str,
+    pub latency_ms: f64,
+    pub usage: assay.core.Usage,
+    pub outputs: Map<str, std.json.Value>,
+    pub parse_ok: bool,
+    pub error: str,
+    pub trace: Vec<assay.core.Prediction>,
+}
+
+/// Aggregate evaluation statistics.
+@derive(Copy, std.Json)
+pub struct EvalSummary {
+    pub count: u64,
+    pub mean_score: f64,
+    pub pass_rate: f64,
+    pub latency_p50_ms: f64,
+    pub latency_p95_ms: f64,
+    pub latency_p99_ms: f64,
+    pub cache_hit_rate: f64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+    pub errors: u64,
+}
+
+/// Full evaluation report: aggregate summary plus per-example results in input order.
+@derive(std.Json)
+pub struct EvalReport {
+    pub summary: EvalSummary,
+    pub results: Vec<ExampleResult>,
+}
+
+/// Options for `bootstrap_few_shot`.
+@derive(std.Json)
+pub struct BootstrapFewShotConfig {
+    pub max_bootstrapped_demos: u64 = 4
+    pub max_labeled_demos: u64 = 2
+    pub max_candidates: u64 = 3
+    pub metric_threshold: f64 = 0.5
+    pub seed: u64 = 0
+    pub max_concurrency: u64 = 8
+    pub checkpoint_db: str = ""
+    pub run_id: str = ""
+    pub resume: bool = false
+}
+
+/// Options for `bootstrap_random_search`.
+@derive(std.Json)
+pub struct BootstrapRSConfig {
+    pub max_bootstrapped_demos: u64 = 4
+    pub max_labeled_demos: u64 = 2
+    pub max_demos: u64 = 4
+    pub num_trials: u64 = 8
+    pub metric_threshold: f64 = 0.5
+    pub seed: u64 = 0
+    pub max_concurrency: u64 = 8
+    pub checkpoint_db: str = ""
+    pub run_id: str = ""
+    pub resume: bool = false
+}
+
+/// Options for `mipro_v2`.
+@derive(std.Json)
+pub struct MiproConfig {
+    pub num_instruction_candidates: u64 = 4
+    pub num_demo_sets: u64 = 3
+    pub max_trials: u64 = 12
+    pub minibatch_size: u64 = 4
+    pub checkpoint_every: u64 = 4
+    pub threshold: f64 = 0.5
+    pub seed: u64 = 0
+    pub max_concurrency: u64 = 8
+    pub checkpoint_db: str = ""
+    pub run_id: str = ""
+    pub resume: bool = false
+}
+
+/// Options for `gepa`, including metric-call, USD, and generation budgets.
+@derive(std.Json)
+pub struct GepaConfig {
+    pub max_metric_calls: u64 = 60
+    pub max_usd: f64 = 0.0
+    pub max_generations: u64 = 4
+    pub minibatch_size: u64 = 2
+    pub threshold: f64 = 0.5
+    pub seed: u64 = 0
+    pub max_concurrency: u64 = 8
+    pub checkpoint_db: str = ""
+    pub run_id: str = ""
+    pub resume: bool = false
+}
+
+/// Options for `simba`.
+@derive(std.Json)
+pub struct SimbaConfig {
+    pub num_minibatches: u64 = 6
+    pub minibatch_size: u64 = 2
+    pub max_demos: u64 = 4
+    pub num_candidates: u64 = 4
+    pub threshold: f64 = 0.5
+    pub seed: u64 = 0
+    pub max_concurrency: u64 = 8
+    pub checkpoint_db: str = ""
+    pub run_id: str = ""
+    pub resume: bool = false
+}
+
+/// One optimizer trial or candidate evaluation.
+@derive(std.Json)
+pub struct TrialResult {
+    pub trial_index: u64
+    pub optimizer: str
+    pub label: str
+    pub score: f64
+    pub generation: u64
+    pub instruction: str
+    pub demo_count: u64
+    pub parent: Option<u64> = Option.None
+}
+
+/// One entry in the optimizer lineage.
+@derive(std.Json)
+pub struct LineageEntry {
+    pub candidate_id: u64,
+    pub parent_id: Option<u64> = Option.None,
+    pub generation: u64,
+    pub mutation: str,
+    pub score: f64,
+    pub minibatch_score: f64 = 0.0,
+    pub instruction: str
+    pub demo_count: u64
+}
+
+/// Result of an optimizer run.
+@derive(std.Json)
+pub struct OptimizeResult {
+    pub program: assay.core.CompiledProgram,
+    pub baseline_score: f64,
+    pub best_score: f64,
+    pub validation: EvalReport,
+    pub trials: Vec<TrialResult>,
+    pub lineage: Vec<LineageEntry>,
+    pub metric_calls: u64,
+    pub generations: u64,
+    pub cost_usd: f64,
+    pub resumed: bool,
+}
