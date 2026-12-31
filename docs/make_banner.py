@@ -60,8 +60,8 @@ def make_icon(src: Image.Image) -> Image.Image:
 def gradient_bg(w, h):
     base = Image.new("RGBA", (w, h))
     # vertical dark gradient with subtle color cast
-    top = (8, 8, 22)
-    bottom = (20, 13, 46)
+    top = (18, 2, 4)
+    bottom = (58, 6, 10)
     px = base.load()
     for y in range(h):
         t = y / max(1, h - 1)
@@ -71,10 +71,11 @@ def gradient_bg(w, h):
     # colored glow blobs behind the tubes and title
     glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
-    gd.ellipse((-180, -140, 560, 520), fill=(124, 58, 237, 90))     # purple
-    gd.ellipse((120, 260, 760, 860), fill=(6, 182, 212, 80))        # cyan
-    gd.ellipse((380, -220, 980, 320), fill=(245, 158, 11, 65))      # gold
-    gd.ellipse((900, 260, 1700, 900), fill=(37, 99, 235, 55))       # blue
+    gd.ellipse((-180, -140, 560, 520), fill=(220, 38, 38, 100))       # bright red
+    gd.ellipse((120, 260, 760, 860), fill=(153, 27, 27, 100))         # crimson
+    gd.ellipse((380, -220, 980, 320), fill=(127, 29, 29, 110))        # dark red
+    gd.ellipse((900, 260, 1700, 900), fill=(234, 88, 12, 60))         # ember orange
+    gd.ellipse((520, 60, 1240, 620), fill=(190, 18, 60, 50))          # blood rose behind title
     glow = glow.filter(ImageFilter.GaussianBlur(120))
     base = Image.alpha_composite(base, glow)
 
@@ -134,8 +135,8 @@ def main():
     # eyebrow pill
     pw, _ = draw_pill(
         draw, x0, 92, "NATIVE  ·  DSPY 3.5-COMPATIBLE  ·  BLOOD",
-        fill=(38, 36, 74, 255), text_fill=(226, 232, 240, 255), fnt=font(19, 2),
-        outline=(129, 140, 248, 200),
+        fill=(58, 10, 14, 235), text_fill=(254, 226, 226, 255), fnt=font(19, 2),
+        outline=(248, 113, 113, 220),
     )
 
     # Title
@@ -144,25 +145,25 @@ def main():
     # thin accent gradient rule under title
     for i in range(520):
         t = i / 519
-        r = int(192 + (37 - 192) * t)
-        g = int(132 + (99 - 132) * t)
-        b = int(252)
+        r = int(248 + (127 - 248) * t)
+        g = int(113 + (29 - 113) * t)
+        b = int(113 + (29 - 113) * t)
         draw.line((x0, 348, x0 + i, 348), fill=(r, g, b, 255), width=4)
 
     tag_font = font(38, 5)
-    draw.text((x0, 374), "Native prompt compiler and optimizer", font=tag_font, fill=(226, 232, 240, 255))
-    draw.text((x0, 424), "for DSPy 3.5 programs, written in Blood.", font=tag_font, fill=(226, 232, 240, 255))
+    draw.text((x0, 374), "Native prompt compiler and optimizer", font=tag_font, fill=(254, 226, 226, 255))
+    draw.text((x0, 424), "for DSPy 3.5 programs, written in Blood.", font=tag_font, fill=(254, 226, 226, 255))
 
     # Feature pills
     pills = ["XMLAdapter", "GEPA", "MIPROv2", "SIMBA", "BootstrapFewShot"]
     px, py = x0, 506
     pf = font(22, 2)
     colors = [
-        ((76, 29, 149, 255), (237, 233, 254, 255), (167, 139, 250, 255)),
-        ((30, 58, 138, 255), (219, 234, 254, 255), (96, 165, 250, 255)),
-        ((21, 94, 117, 255), (207, 250, 254, 255), (34, 211, 238, 255)),
-        ((120, 53, 15, 255), (254, 243, 199, 255), (251, 191, 36, 255)),
-        ((127, 29, 29, 255), (255, 228, 230, 255), (251, 113, 133, 255)),
+        ((127, 29, 29, 255), (254, 226, 226, 255), (248, 113, 113, 255)),
+        ((153, 27, 27, 255), (254, 202, 202, 255), (252, 165, 165, 255)),
+        ((185, 28, 28, 255), (255, 228, 230, 255), (252, 165, 165, 255)),
+        ((120, 20, 20, 255), (254, 215, 200, 255), (251, 146, 60, 255)),
+        ((87, 13, 18, 255), (254, 226, 226, 255), (239, 68, 68, 255)),
     ]
     for i, label in enumerate(pills):
         fill, tcol, outline = colors[i % len(colors)]
