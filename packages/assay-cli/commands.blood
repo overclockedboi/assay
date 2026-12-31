@@ -1,0 +1,352 @@
+/// Command dispatch and the service-backed commands: run, eval, and optimize.
+/// Offline commands live in `project.blood`.
+namespace assay.cli
+
+fn checked_opt(result: Result<assay.opt.OptimizeResult, assay.opt.OptError>) -> assay.opt.OptimizeResult fails { CliError } {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(err) => fail CliError { message: "optimizer failed: ${err.message}" },
+    }
+}
+
+fn cmd_run_live(
+    config: Option<str>,
+    compiled: Option<str>,
+    input: Option<str>,
+    input_file: Option<str>,
+) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+    http.Client,
+} fails { CliError } {
+    let config_path = arg_or(config, "assay.toml")
+    let spec = load_spec(config_path)?
+    let inputs = read_input(input, input_file)?
+    let (program, _source) = resolve_program(spec, compiled, true)?
+    prepare_cache(spec)?
+    let live = make_live_config(spec)?
+    provide { assay.lm.LmClient.Live(live) } {
+        provide { assay.core.ToolRunner.Disabled } {
+            let res: Result<assay.core.RunResult, assay.core.LmError> = try assay.core.run_program(spec, program, inputs)
+            match res {
+                .Ok(run) => "${std.json.encode_pretty(run)}\n".clone(),
+                .Err(err) => fail CliError { message: "run failed: ${assay.core.error_text(err)}" },
+            }
+        }
+    }
+}
+
+fn cmd_eval_live(
+    config: Option<str>,
+    data: Option<str>,
+    compiled: Option<str>,
+    metric: Option<str>,
+    max_concurrency: Option<u64>,
+    verbose: bool,
+) -> (str, u8) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+    http.Client,
+} fails { CliError } {
+    let config_path = arg_or(config, "assay.toml")
+    let spec = load_spec(config_path)?
+    let data_path = arg_or(data, "data/val.jsonl")
+    let examples = load_dataset(data_path)?
+    let metric_choice = resolve_metric(spec, metric)?
+    let (program, source) = resolve_program(spec, compiled, true)?
+    let concurrency = resolve_concurrency(spec, max_concurrency)
+    prepare_cache(spec)?
+    let live = make_live_config(spec)?
+    provide { assay.lm.LmClient.Live(live) } {
+        provide { assay.opt.Scorer.MetricExec(metric_choice.config.clone(), spec.lm.clone()), assay.core.ToolRunner.Disabled } {
+            let report = assay.opt.evaluate(spec, program, examples, concurrency)
+            let results = if verbose {
+                report.results.clone()
+            } else {
+                Vec.new<assay.opt.ExampleResult>()
+            }
+            let output = EvalOutput {
+                program: spec.name.clone(),
+                metric: metric_choice.text.clone(),
+                source: source.clone(),
+                summary: report.summary,
+                results: results,
+            }
+            let errors = report.summary.errors
+            let count = report.summary.count
+            let code: u8 = if errors > 0 { 1 } else { 0 }
+            if errors > 0 {
+                std.sys.Stdio.eprintln("assay: $errors of $count example(s) failed")
+            }
+            ("${std.json.encode_pretty(output)}\n".clone(), code)
+        }
+    }
+}
+
+fn optimize_core(
+    spec: assay.core.ProgramSpec,
+    train: Vec<assay.core.Example>,
+    val: Vec<assay.core.Example>,
+    options: OptimizeOptions,
+    concurrency: u64,
+) -> assay.opt.OptimizeResult needs {
+    assay.core.LmClient,
+    assay.core.ToolRunner,
+    assay.opt.Scorer,
+    std.tasks.Tasks,
+    std.sys.Fs,
+} fails { CliError } {
+    let raw_name = arg_or(options.optimizer, "bootstrap_few_shot")
+    let name = std.text.ascii_lower_str(raw_name)
+    let db = arg_or(options.checkpoint_db, ".assay/runs.sqlite")
+    ensure_parent(db)?
+    let run_id = match options.run_id.clone() {
+        .Some(value) => value,
+        .None => "",
+    }
+    let resume = options.resume
+    let seed = options.seed ?? 0
+    let threshold = std.num.clamp(options.threshold ?? 0.5, 0.0, 1.0)
+    if name == "bootstrap_few_shot" || name == "bootstrap-few-shot" || name == "fewshot" {
+        let cfg = assay.opt.BootstrapFewShotConfig {
+            max_bootstrapped_demos: 4,
+            max_labeled_demos: 2,
+            max_candidates: options.max_candidates ?? 3,
+            metric_threshold: threshold,
+            seed: seed,
+            max_concurrency: concurrency,
+            checkpoint_db: db.clone(),
+            run_id: run_id,
+            resume: resume,
+        }
+        let res: Result<assay.opt.OptimizeResult, assay.opt.OptError> = try assay.opt.bootstrap_few_shot(spec, train, val, cfg)
+        return checked_opt(res)?
+    }
+    if name == "bootstrap_rs" || name == "bootstrap-rs" || name == "bootstrap_random_search" {
+        let cfg = assay.opt.BootstrapRSConfig {
+            max_bootstrapped_demos: 4,
+            max_labeled_demos: 2,
+            max_demos: 4,
+            num_trials: options.num_trials ?? 8,
+            metric_threshold: threshold,
+            seed: seed,
+            max_concurrency: concurrency,
+            checkpoint_db: db.clone(),
+            run_id: run_id,
+            resume: resume,
+        }
+        let res: Result<assay.opt.OptimizeResult, assay.opt.OptError> = try assay.opt.bootstrap_random_search(spec, train, val, cfg)
+        return checked_opt(res)?
+    }
+    if name == "mipro_v2" || name == "mipro" || name == "mipro-v2" {
+        let cfg = assay.opt.MiproConfig {
+            num_instruction_candidates: 4,
+            num_demo_sets: 3,
+            max_trials: options.max_trials ?? 12,
+            minibatch_size: 4,
+            checkpoint_every: 4,
+            threshold: threshold,
+            seed: seed,
+            max_concurrency: concurrency,
+            checkpoint_db: db.clone(),
+            run_id: run_id,
+            resume: resume,
+        }
+        let res: Result<assay.opt.OptimizeResult, assay.opt.OptError> = try assay.opt.mipro_v2(spec, train, val, cfg)
+        return checked_opt(res)?
+    }
+    if name == "gepa" {
+        let cfg = assay.opt.GepaConfig {
+            max_metric_calls: options.max_metric_calls ?? 60,
+            max_usd: options.max_usd ?? 0.0,
+            max_generations: options.max_generations ?? 4,
+            minibatch_size: 2,
+            threshold: threshold,
+            seed: seed,
+            max_concurrency: concurrency,
+            checkpoint_db: db.clone(),
+            run_id: run_id,
+            resume: resume,
+        }
+        let res: Result<assay.opt.OptimizeResult, assay.opt.OptError> = try assay.opt.gepa(spec, val, cfg)
+        return checked_opt(res)?
+    }
+    if name == "simba" {
+        let cfg = assay.opt.SimbaConfig {
+            num_minibatches: 6,
+            minibatch_size: 2,
+            max_demos: 4,
+            num_candidates: options.num_candidates ?? 4,
+            threshold: threshold,
+            seed: seed,
+            max_concurrency: concurrency,
+            checkpoint_db: db.clone(),
+            run_id: run_id,
+            resume: resume,
+        }
+        let res: Result<assay.opt.OptimizeResult, assay.opt.OptError> = try assay.opt.simba(spec, train, val, cfg)
+        return checked_opt(res)?
+    }
+    fail CliError { message: "unknown optimizer '$name' (expected bootstrap_few_shot, bootstrap_rs, mipro_v2, gepa, or simba)" }
+}
+
+fn validate_reflection_config(spec: assay.core.ProgramSpec) fails { CliError } {
+    match spec.reflection_lm {
+        .Some(ref_lm) => {
+            if ref_lm.provider != spec.lm.provider {
+                fail CliError { message: "reflection_lm provider '${ref_lm.provider}' differs from lm provider '${spec.lm.provider}'; reflection_lm must share provider, base_url, and api_key_env with lm" }
+            }
+            if ref_lm.base_url != spec.lm.base_url {
+                fail CliError { message: "reflection_lm base_url '${ref_lm.base_url}' differs from lm base_url '${spec.lm.base_url}'; reflection_lm must share provider, base_url, and api_key_env with lm" }
+            }
+            if ref_lm.api_key_env != spec.lm.api_key_env {
+                fail CliError { message: "reflection_lm api_key_env '${ref_lm.api_key_env}' differs from lm api_key_env '${spec.lm.api_key_env}'; reflection_lm must share provider, base_url, and api_key_env with lm" }
+            }
+        },
+        .None => {},
+    }
+}
+
+fn cmd_optimize_live(options: OptimizeOptions) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+    http.Client,
+} fails { CliError } {
+    let config_path = arg_or(options.config, "assay.toml")
+    let spec = load_spec(config_path)?
+    validate_reflection_config(spec)?
+    let train_path = arg_or(options.train, "data/train.jsonl")
+    let val_path = arg_or(options.val, "data/val.jsonl")
+    let train = load_dataset(train_path)?
+    let val = load_dataset(val_path)?
+    let metric_choice = resolve_metric(spec, options.metric)?
+    let out_path = arg_or(options.out, "compiled.json")
+    let concurrency = resolve_concurrency(spec, options.max_concurrency)
+    prepare_cache(spec)?
+    let live = make_live_config(spec)?
+    provide { assay.lm.LmClient.Live(live) } {
+        provide { assay.opt.Scorer.MetricExec(metric_choice.config.clone(), spec.lm.clone()), assay.core.ToolRunner.Disabled } {
+            let result = optimize_core(spec, train, val, options, concurrency)?
+            let program = result.program.clone()
+            write_text(out_path.clone(), assay.core.compiled_to_json(program.clone()))?
+            let output = OptimizeOutput {
+                program: program.name.clone(),
+                optimizer: program.optimizer.clone(),
+                out: out_path.clone(),
+                baseline_score: result.baseline_score,
+                best_score: result.best_score,
+                validation: result.validation.summary,
+                trials: result.trials.len(),
+                metric_calls: result.metric_calls,
+                generations: result.generations,
+                cost_usd: result.cost_usd,
+                resumed: result.resumed,
+            }
+            "${std.json.encode_pretty(output)}\n".clone()
+        }
+    }
+}
+
+fn dispatch(cmd: Cli) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let result: Result<u8, CliError> = try {
+        let (output, code) = match cmd {
+            .Init { dir, force } => (cmd_init(dir, force)?, 0u8),
+            .Run { config, compiled, input, input_file } => (cmd_run_live(config, compiled, input, input_file)?, 0u8),
+            .Eval { config, data, compiled, metric, max_concurrency, verbose } => cmd_eval_live(config, data, compiled, metric, max_concurrency, verbose)?,
+            .Optimize {
+                config,
+                train,
+                val,
+                metric,
+                optimizer,
+                out,
+                checkpoint_db,
+                run_id,
+                resume,
+                seed,
+                threshold,
+                max_concurrency,
+                max_candidates,
+                num_trials,
+                max_trials,
+                num_candidates,
+                max_generations,
+                max_metric_calls,
+                max_usd,
+            } => {
+                let options = OptimizeOptions {
+                    config: config.clone(),
+                    train: train.clone(),
+                    val: val.clone(),
+                    metric: metric.clone(),
+                    optimizer: optimizer.clone(),
+                    out: out.clone(),
+                    checkpoint_db: checkpoint_db.clone(),
+                    run_id: run_id.clone(),
+                    resume: resume,
+                    seed: seed,
+                    threshold: threshold,
+                    max_concurrency: max_concurrency,
+                    max_candidates: max_candidates,
+                    num_trials: num_trials,
+                    max_trials: max_trials,
+                    num_candidates: num_candidates,
+                    max_generations: max_generations,
+                    max_metric_calls: max_metric_calls,
+                    max_usd: max_usd,
+                }
+                (cmd_optimize_live(options)?, 0u8)
+            },
+            .Diff { left, right } => (cmd_diff(left, right)?, 0u8),
+            .ExportDspy { program, output, dspy_version } => (cmd_export_dspy(program, output, dspy_version)?, 0u8),
+            .Cache { action, config, db } => (cmd_cache(action, config, db)?, 0u8),
+        }
+        if !output.is_empty() {
+            write_stdout(output)?
+        }
+        code
+    }
+    match result {
+        .Ok(code) => code,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("assay: ${err.message}")
+            1
+        },
+    }
+}
+
+/// Parse arguments and run the matching command. Returns the process exit code.
+pub fn exec_words(words: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let parsed: Result<Cli, cli.Usage> = try cli.parse_versioned<Cli>("assay", VERSION, words.clone())
+    match parsed {
+        .Ok(cmd) => dispatch(cmd),
+        .Err(usage) => cli.report(move usage),
+    }
+}

@@ -34,15 +34,21 @@ revoke it first.
 
 - `assay.core` performs no network, file, or process I/O. It parses untrusted model output and
   dataset text, so crashes or incorrect parsing from hostile input are in scope.
-- `assay.lm` (HTTP providers, cache/run store), `assay.opt` (evaluator and optimizers), the
-  planned CLI, the C ABI boundary, and the planned Python wrapper have more relevant attack
-  surface. CI tests these offline; reports about live provider, SQLite, or checkpoint handling
-  are in scope.
+- `assay.lm` (HTTP providers, cache/run store), `assay.opt` (evaluator and optimizers),
+  `assay.cli` (config/dataset/stdin parsing, file writes, live provider calls via HTTP and
+  `exec_metric` subprocesses), the C ABI boundary, and the planned Python wrapper have more
+  relevant attack surface. CI tests these offline; reports about live provider, SQLite, CLI,
+  cache, or checkpoint handling are in scope.
+- `assay.cli` defaults to Blood's `http.Client.Host` plus `tls.Unaudited`, which rejects plain
+  `http://` URLs and uses TLS for HTTPS. The local benchmark in `benchmarks/` runs a separate
+  build that enables loopback HTTP to a 127.0.0.1 mock server; it is not part of the default
+  CLI or production surface.
 - TLS support uses Blood's `pkg/tls` stack through `pkg/http`. Blood marks it as pre-alpha and
   unaudited, not for production use. That limitation belongs in the report context.
 - Model prompts, tool calls, and `exec_metric` commands can run arbitrary user-supplied
-  operations by design. Reports should show a boundary escape, not expected behavior of a
-  command the user configured.
+  operations by design; `assay eval` and `assay optimize` use `Scorer.MetricExec`, which can
+  execute a configured shell metric command. Reports should show a boundary escape, not
+  expected behavior of a command the user configured.
 
 ## Disclosure
 

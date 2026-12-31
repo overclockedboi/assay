@@ -1,0 +1,535 @@
+/// Project files, dataset/state loading, and offline CLI commands (init, diff,
+/// export-dspy, cache) over `assay.core` and `assay.lm`.
+namespace assay.cli
+
+fn arg_or(value: Option<str>, fallback: str) -> str {
+    match value {
+        .Some(s) => if s.trim().is_empty() { fallback.clone() } else { s.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+fn io_message(err: std.sys.IoError) -> str {
+    let where = err.path.clone()
+    let kind = err.kind
+    "$where: $kind"
+}
+
+fn ensure_parent(path: str) needs { std.sys.Fs } fails { CliError } {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    if parent.is_empty() || parent == "." || parent == "/" {
+        return
+    }
+    let res: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(parent.clone())?
+        true
+    }
+    match res {
+        .Ok(_) => {},
+        .Err(err) => fail CliError { message: "cannot create directory '$parent': ${io_message(err)}" },
+    }
+}
+
+fn make_dir(path: str) needs { std.sys.Fs } fails { CliError } {
+    if path.is_empty() || path == "." {
+        return
+    }
+    let res: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(path.clone())?
+        true
+    }
+    match res {
+        .Ok(_) => {},
+        .Err(err) => fail CliError { message: "cannot create directory '$path': ${io_message(err)}" },
+    }
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { CliError } {
+    let res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match res {
+        .Ok(found) => found,
+        .Err(err) => fail CliError { message: "cannot inspect '$path': ${io_message(err)}" },
+    }
+}
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: where } => fail CliError { message: "cannot read '$where': $kind" },
+        std.Malformed { .. } => fail CliError { message: "file '$path' is not valid UTF-8" },
+    }
+}
+
+fn write_text(path: str, text: str) needs { std.sys.Fs } fails { CliError } {
+    ensure_parent(path)?
+    let res: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    }
+    match res {
+        .Ok(_) => {},
+        .Err(err) => fail CliError { message: "cannot write '$path': ${io_message(err)}" },
+    }
+}
+
+fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
+    let res: Result<bool, std.sys.IoError> = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    }
+    match res {
+        .Ok(_) => {},
+        .Err(err) => fail CliError { message: "cannot write stdout: ${io_message(err)}" },
+    }
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } fails { CliError } {
+    let res: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Stdio.read_all_bytes(1_048_576)
+    let bytes = match res {
+        .Ok(b) => b,
+        .Err(err) => fail CliError { message: "cannot read stdin: ${io_message(err)}" },
+    }
+    try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => fail CliError { message: "stdin is not valid UTF-8" },
+    }
+}
+
+fn parse_json_object(text: str, label: str) -> std.Map<str, std.json.Value> fails { CliError } {
+    let res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    let value = match res {
+        .Ok(v) => v,
+        .Err(_) => fail CliError { message: "$label is not valid JSON" },
+    }
+    if !value.is_object() {
+        fail CliError { message: "$label must be a JSON object" }
+    }
+    assay.core.object_to_map(value)
+}
+
+fn read_input(input: Option<str>, input_file: Option<str>) -> std.Map<str, std.json.Value> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    match input {
+        .Some(_) => match input_file {
+            .Some(_) => fail CliError { message: "use only one of --input and --input-file" },
+            .None => {},
+        },
+        .None => {},
+    }
+    let text = match input {
+        .Some(raw) => raw,
+        .None => match input_file {
+            .Some(path) => read_text(path)?,
+            .None => read_stdin()?,
+        },
+    }
+    let parsed = parse_json_object(text, "input")?
+    parsed
+}
+
+fn load_spec(path: str) -> assay.core.ProgramSpec needs { std.sys.Fs } fails { CliError } {
+    let text = read_text(path)?
+    let res: Result<assay.core.ProgramSpec, assay.core.SpecError> = try assay.core.parse_program_toml(text)
+    match res {
+        .Ok(spec) => {
+            if !assay.core.validate_bindings(spec.clone()) {
+                fail CliError { message: "assay.toml '$path' has a binding to a missing module or output" }
+            }
+            spec
+        },
+        .Err(err) => fail CliError { message: "invalid program spec '$path': ${err.message}" },
+    }
+}
+
+fn load_dataset(path: str) -> Vec<assay.core.Example> needs { std.sys.Fs } fails { CliError } {
+    let text = read_text(path)?
+    let res: Result<Vec<assay.core.Example>, assay.core.DatasetError> = try assay.core.load_jsonl(text)
+    match res {
+        .Ok(rows) => {
+            if rows.len() == 0 {
+                fail CliError { message: "dataset '$path' has no examples" }
+            }
+            rows
+        },
+        .Err(err) => fail CliError { message: "invalid dataset '$path': ${err.message}" },
+    }
+}
+
+fn load_compiled(path: str) -> assay.core.CompiledProgram needs { std.sys.Fs } fails { CliError } {
+    let text = read_text(path)?
+    let res: Result<assay.core.CompiledProgram, std.json.Bad> = try assay.core.compiled_from_json(text)
+    match res {
+        .Ok(program) => program,
+        .Err(_) => fail CliError { message: "invalid compiled program JSON in '$path'" },
+    }
+}
+
+fn resolve_program(
+    spec: assay.core.ProgramSpec,
+    compiled: Option<str>,
+    use_default_file: bool,
+) -> (assay.core.CompiledProgram, str) needs { std.sys.Fs } fails { CliError } {
+    match compiled {
+        .Some(path) => {
+            let owned = path.clone()
+            let program = load_compiled(owned.clone())?
+            (program, owned)
+        },
+        .None => {
+            if use_default_file && path_exists("compiled.json")? {
+                let program = load_compiled("compiled.json")?
+                (program, "compiled.json")
+            } else {
+                (assay.core.baseline_program(spec), "baseline")
+            }
+        },
+    }
+}
+
+struct MetricChoice {
+    text: str
+    config: assay.metrics.MetricConfig
+}
+
+fn resolve_metric(spec: assay.core.ProgramSpec, metric: Option<str>) -> MetricChoice fails { CliError } {
+    let field = spec.modules[0].outputs[0].name.clone()
+    let fallback = "exact_match:field=$field".clone()
+    let text = match metric {
+        .Some(raw) => if raw.trim().is_empty() { fallback.clone() } else { raw.trim().clone() },
+        .None => fallback.clone(),
+    }
+    let res: Result<assay.metrics.MetricConfig, assay.metrics.MetricError> = try assay.metrics.parse_metric_config(text)
+    match res {
+        .Ok(config) => MetricChoice { text: text, config: config },
+        .Err(err) => fail CliError { message: "invalid metric '$text': ${err.message}" },
+    }
+}
+
+fn resolve_concurrency(spec: assay.core.ProgramSpec, max_concurrency: Option<u64>) -> u64 {
+    match max_concurrency {
+        .Some(n) => if n == 0 { 1 } else { n },
+        .None => if spec.lm.max_concurrency == 0 { 1 } else { spec.lm.max_concurrency },
+    }
+}
+
+fn prepare_cache(spec: assay.core.ProgramSpec) needs { std.sys.Fs } fails { CliError } {
+    if !spec.lm.cache_db.trim().is_empty() {
+        ensure_parent(spec.lm.cache_db)?
+    }
+}
+
+fn make_live_config(spec: assay.core.ProgramSpec) -> assay.lm.LiveLmConfig needs { std.sys.Env } fails { CliError } {
+    let res: Result<str, assay.core.LmError> = try assay.lm.resolve_api_key(spec.lm.provider.clone(), spec.lm.api_key_env.clone())
+    let key = match res {
+        .Ok(value) => value,
+        .Err(err) => fail CliError { message: "cannot resolve API key: ${assay.core.error_text(err)}" },
+    }
+    let cfg = assay.lm.config_from_lm_config(spec.lm.clone())
+    cfg.api_key = key
+    cfg
+}
+
+fn project_path(root: str, rel: str) -> str {
+    if root.is_empty() || root == "." {
+        rel.clone()
+    } else {
+        std.path.join(root, rel)
+    }
+}
+
+fn init_toml() -> str {
+    let lines = Vec.new<str>()
+    lines.push("[program]")
+    lines.push(r#"name = "ticket-router""#)
+    lines.push(r#"adapter = "xml""#)
+    lines.push("")
+    lines.push("[lm]")
+    lines.push(r#"provider = "openai""#)
+    lines.push(r#"model = "gpt-4o-mini""#)
+    lines.push(r#"base_url = "https://api.openai.com/v1""#)
+    lines.push("temperature = 0.0")
+    lines.push("max_concurrency = 8")
+    lines.push("rpm_limit = 0")
+    lines.push("tpm_limit = 0")
+    lines.push(r#"cache_db = ".assay/cache.sqlite""#)
+    lines.push("")
+    lines.push("[[modules]]")
+    lines.push(r#"id = "classify""#)
+    lines.push(r#"kind = "predict""#)
+    lines.push(r#"instruction = "Classify the customer ticket.""#)
+    lines.push("inputs = [")
+    lines.push(r#"  { name = "ticket", type = "string", desc = "Customer ticket text" }"#)
+    lines.push("]")
+    lines.push("outputs = [")
+    lines.push(r#"  { name = "department", type = "enum(billing,technical)", desc = "Target team" }"#)
+    lines.push("]")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn init_train() -> str {
+    let lines = Vec.new<str>()
+    lines.push(r#"{"id":"tr1","inputs":{"ticket":"Refund my invoice"},"expected":{"department":"billing"}}"#)
+    lines.push(r#"{"id":"tr2","inputs":{"ticket":"App crashes on login"},"expected":{"department":"technical"}}"#)
+    lines.push(r#"{"id":"tr3","inputs":{"ticket":"Wrong charge on my card"},"expected":{"department":"billing"}}"#)
+    lines.push(r#"{"id":"tr4","inputs":{"ticket":"Cannot login to dashboard"},"expected":{"department":"technical"}}"#)
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn init_val() -> str {
+    let lines = Vec.new<str>()
+    lines.push(r#"{"id":"va1","inputs":{"ticket":"Please refund my invoice"},"expected":{"department":"billing"}}"#)
+    lines.push(r#"{"id":"va2","inputs":{"ticket":"The app has a login bug"},"expected":{"department":"technical"}}"#)
+    lines.push(r#"{"id":"va3","inputs":{"ticket":"I see a wrong charge"},"expected":{"department":"billing"}}"#)
+    lines.push(r#"{"id":"va4","inputs":{"ticket":"Dashboard crashes with an error"},"expected":{"department":"technical"}}"#)
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn cmd_init(dir: Option<str>, force: bool) -> str needs { std.sys.Fs } fails { CliError } {
+    let requested = match dir {
+        .Some(raw) => if raw.trim().is_empty() { "." } else { raw.trim().clone() },
+        .None => ".",
+    }
+    let root = if requested == "." || requested == "" { "." } else { requested.clone() }
+    let config_path = project_path(root, "assay.toml")
+    let train_path = project_path(root, "data/train.jsonl")
+    let val_path = project_path(root, "data/val.jsonl")
+    if !force {
+        if path_exists(config_path)? {
+            fail CliError { message: "refusing to overwrite '$config_path' (use --force)" }
+        }
+        if path_exists(train_path)? {
+            fail CliError { message: "refusing to overwrite '$train_path' (use --force)" }
+        }
+        if path_exists(val_path)? {
+            fail CliError { message: "refusing to overwrite '$val_path' (use --force)" }
+        }
+    }
+    make_dir(root)?
+    make_dir(project_path(root, "data"))?
+    make_dir(project_path(root, ".assay"))?
+    write_text(config_path, init_toml())?
+    write_text(train_path, init_train())?
+    write_text(val_path, init_val())?
+    let shown = if root == "." { "." } else { root }
+    let output = Vec.new<str>()
+    output.push("initialized $shown")
+    output.push("  assay.toml")
+    output.push("  data/train.jsonl")
+    output.push("  data/val.jsonl")
+    "${std.text.join(output, "\n")}\n"
+}
+
+fn demo_signature(demo: assay.core.Demo) -> str {
+    let inputs = std.json.encode(demo.inputs.clone())
+    let outputs = std.json.encode(demo.outputs.clone())
+    "$inputs=>$outputs"
+}
+
+fn demo_in_list(demos: Vec<assay.core.Demo>, key: str) -> bool {
+    for demo in demos {
+        if demo_signature(demo) == key {
+            return true
+        }
+    }
+    false
+}
+
+fn find_module(program: assay.core.CompiledProgram, id: str) -> Option<u64> {
+    let index: u64 = 0
+    for module in program.modules.clone() {
+        if module.module_id == id {
+            return Option.Some(index)
+        }
+        index += 1
+    }
+    Option.None
+}
+
+fn history_text(values: Vec<f64>) -> str {
+    let parts = Vec.new<str>()
+    for value in values {
+        parts.push("$value")
+    }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+fn module_order_text(program: assay.core.CompiledProgram) -> str {
+    let parts = Vec.new<str>()
+    for module in program.modules.clone() {
+        parts.push(module.module_id.clone())
+    }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+fn diff_programs(left: assay.core.CompiledProgram, right: assay.core.CompiledProgram) -> str {
+    let lines = Vec.new<str>()
+    let changed = false
+    if left.name != right.name {
+        lines.push("program: ${left.name} -> ${right.name}")
+        changed = true
+    } else {
+        lines.push("program: ${left.name}")
+    }
+    if left.adapter != right.adapter {
+        lines.push("adapter: ${left.adapter} -> ${right.adapter}")
+        changed = true
+    } else {
+        lines.push("adapter: ${left.adapter}")
+    }
+    if left.optimizer != right.optimizer {
+        lines.push("optimizer: ${left.optimizer} -> ${right.optimizer}")
+        changed = true
+    } else {
+        lines.push("optimizer: ${left.optimizer}")
+    }
+    if left.baseline_score != right.baseline_score {
+        changed = true
+    }
+    lines.push("baseline_score: ${left.baseline_score} -> ${right.baseline_score}")
+    if left.best_score != right.best_score {
+        changed = true
+    }
+    lines.push("best_score: ${left.best_score} -> ${right.best_score}")
+    let left_history = history_text(left.history.clone())
+    let right_history = history_text(right.history.clone())
+    if left_history != right_history {
+        changed = true
+        lines.push("history: $left_history -> $right_history")
+    } else {
+        lines.push("history: $left_history")
+    }
+    let left_order = module_order_text(left.clone())
+    let right_order = module_order_text(right.clone())
+    if left_order != right_order {
+        changed = true
+        lines.push("module order: $left_order -> $right_order")
+    }
+    for left_module in left.modules.clone() {
+        match find_module(right.clone(), left_module.module_id.clone()) {
+            .None => {
+                changed = true
+                lines.push("module ${left_module.module_id}: removed")
+            },
+            .Some(index) => {
+                let right_module = right.modules[index].clone()
+                lines.push("module ${left_module.module_id}:")
+                let module_changed = false
+                if left_module.instruction != right_module.instruction {
+                    changed = true
+                    module_changed = true
+                    lines.push("  instruction:")
+                    lines.push("    - ${left_module.instruction}")
+                    lines.push("    + ${right_module.instruction}")
+                }
+                let added: u64 = 0
+                let removed: u64 = 0
+                for right_demo in right_module.demos.clone() {
+                    if !demo_in_list(left_module.demos.clone(), demo_signature(right_demo)) {
+                        added += 1
+                    }
+                }
+                for left_demo in left_module.demos.clone() {
+                    if !demo_in_list(right_module.demos.clone(), demo_signature(left_demo)) {
+                        removed += 1
+                    }
+                }
+                if added > 0 || removed > 0 || left_module.demos.len() != right_module.demos.len() {
+                    changed = true
+                    module_changed = true
+                    lines.push("  demos: ${left_module.demos.len()} -> ${right_module.demos.len()} ($added added, $removed removed)")
+                }
+                let left_signature = std.json.encode(left_module.signature.clone())
+                let right_signature = std.json.encode(right_module.signature.clone())
+                if left_signature != right_signature {
+                    changed = true
+                    module_changed = true
+                    lines.push("  signature:")
+                    lines.push("    - $left_signature")
+                    lines.push("    + $right_signature")
+                }
+                if !module_changed {
+                    lines.push("  unchanged")
+                }
+            },
+        }
+    }
+    for right_module in right.modules.clone() {
+        match find_module(left.clone(), right_module.module_id.clone()) {
+            .None => {
+                changed = true
+                lines.push("module ${right_module.module_id}: added (${right_module.demos.len()} demos)")
+            },
+            .Some(_) => {},
+        }
+    }
+    if !changed {
+        return "identical\n"
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn cmd_diff(left_path: str, right_path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let left = load_compiled(left_path)?
+    let right = load_compiled(right_path)?
+    diff_programs(left, right)
+}
+
+fn cmd_export_dspy(program_path: str, output: Option<str>, dspy_version: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    let program = load_compiled(program_path)?
+    let version = arg_or(dspy_version, "3.5.1")
+    let state = assay.core.export_dspy_state(program, version)
+    match output {
+        .Some(path) => {
+            write_text(path, state)?
+            ""
+        },
+        .None => "${state}\n".clone(),
+    }
+}
+
+fn resolve_cache_db(config: Option<str>, db: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    match db {
+        .Some(raw) => {
+            if raw.trim().is_empty() {
+                fail CliError { message: "--db must not be empty" }
+            }
+            raw.trim().clone()
+        },
+        .None => {
+            let config_path = arg_or(config, "assay.toml")
+            let spec = load_spec(config_path)?
+            if spec.lm.cache_db.trim().is_empty() {
+                fail CliError { message: "no cache database configured; set lm.cache_db or pass --db" }
+            }
+            spec.lm.cache_db.trim().clone()
+        },
+    }
+}
+
+fn cmd_cache(action: str, config: Option<str>, db: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    let normalized = std.text.ascii_lower_str(action)
+    if normalized != "stats" && normalized != "clear" {
+        fail CliError { message: "unknown cache action '$action' (expected stats or clear)" }
+    }
+    let path = resolve_cache_db(config, db)?
+    if !path_exists(path)? {
+        if normalized == "stats" {
+            return "$path: 0 entries\n".clone()
+        }
+        return "$path: removed 0 entries\n".clone()
+    }
+    if normalized == "stats" {
+        let res: Result<u64, assay.lm.StoreError> = try assay.lm.cache_count(path)
+        match res {
+            .Ok(count) => "$path: $count entries\n".clone(),
+            .Err(err) => fail CliError { message: "cache stats failed: ${err.message}" },
+        }
+    } else {
+        let res: Result<u64, assay.lm.StoreError> = try assay.lm.cache_clear(path)
+        match res {
+            .Ok(removed) => "$path: removed $removed entries\n".clone(),
+            .Err(err) => fail CliError { message: "cache clear failed: ${err.message}" },
+        }
+    }
+}

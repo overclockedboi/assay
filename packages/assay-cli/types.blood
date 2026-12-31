@@ -1,0 +1,169 @@
+/// Command-line interface for Assay: parsing types, results, and errors.
+namespace assay.cli
+
+/// Printed by `assay --version`.
+pub const VERSION: str = "assay 0.1.0"
+
+/// The Assay command-line interface.
+///
+/// `assay` initializes projects, runs and evaluates declarative programs, optimizes
+/// prompts with `assay.opt`, compares compiled state, exports DSPy 3.5 state JSON, and
+/// inspects or clears the LM response cache.
+@derive(cli.Command)
+pub enum Cli {
+    /// Create a starter assay.toml and sample datasets.
+    Init {
+        @cli.Command(positional: true, value_name: "DIR", help: "Project directory (default: current directory)")
+        dir: Option<str>,
+        @cli.Command(help: "Overwrite existing project files")
+        force: bool,
+    },
+    /// Run a compiled program on one JSON input.
+    Run {
+        @cli.Command(value_name: "PATH", help: "Path to assay.toml (default: assay.toml)")
+        config: Option<str>,
+        @cli.Command(value_name: "PATH", help: "Compiled program JSON (default: compiled.json when present, else baseline)")
+        compiled: Option<str>,
+        @cli.Command(value_name: "JSON", help: "Input JSON object (default: read stdin)")
+        input: Option<str>,
+        @cli.Command(value_name: "PATH", help: "Read the input JSON object from a file")
+        input_file: Option<str>,
+    },
+    /// Evaluate a program on a JSONL dataset.
+    Eval {
+        @cli.Command(value_name: "PATH", help: "Path to assay.toml (default: assay.toml)")
+        config: Option<str>,
+        @cli.Command(value_name: "PATH", help: "JSONL dataset (default: data/val.jsonl)")
+        data: Option<str>,
+        @cli.Command(value_name: "PATH", help: "Compiled program JSON (default: compiled.json when present, else baseline)")
+        compiled: Option<str>,
+        @cli.Command(value_name: "SPEC", help: "Metric spec (default: exact_match on the first output field)")
+        metric: Option<str>,
+        @cli.Command(value_name: "N", help: "Maximum parallel workers 1-64 (default: lm.max_concurrency)")
+        max_concurrency: Option<u64>,
+        @cli.Command(help: "Include per-example results in the JSON report")
+        verbose: bool,
+    },
+    /// Optimize a program with assay.opt and save compiled state.
+    Optimize {
+        @cli.Command(value_name: "PATH", help: "Path to assay.toml (default: assay.toml)")
+        config: Option<str>,
+        @cli.Command(value_name: "PATH", help: "Training JSONL dataset (default: data/train.jsonl)")
+        train: Option<str>,
+        @cli.Command(value_name: "PATH", help: "Validation JSONL dataset (default: data/val.jsonl)")
+        val: Option<str>,
+        @cli.Command(value_name: "SPEC", help: "Metric spec (default: exact_match on the first output field)")
+        metric: Option<str>,
+        @cli.Command(value_name: "NAME", help: "bootstrap_few_shot, bootstrap_rs, mipro_v2, gepa, or simba (default: bootstrap_few_shot)")
+        optimizer: Option<str>,
+        @cli.Command(value_name: "PATH", help: "Write compiled program JSON here (default: compiled.json)")
+        out: Option<str>,
+        @cli.Command(value_name: "PATH", help: "SQLite checkpoint database (default: .assay/runs.sqlite)")
+        checkpoint_db: Option<str>,
+        @cli.Command(value_name: "ID", help: "Run id for checkpoint/resume (default: <program>:<optimizer>)")
+        run_id: Option<str>,
+        @cli.Command(help: "Resume an existing run id from the checkpoint database")
+        resume: bool,
+        @cli.Command(value_name: "N", help: "Random seed (default: 0)")
+        seed: Option<u64>,
+        @cli.Command(value_name: "SCORE", help: "Optimizer pass threshold 0-1 (default: 0.5)")
+        threshold: Option<f64>,
+        @cli.Command(value_name: "N", help: "Maximum parallel workers 1-64 (default: lm.max_concurrency)")
+        max_concurrency: Option<u64>,
+        @cli.Command(value_name: "N", help: "BootstrapFewShot candidate count (default: 3)")
+        max_candidates: Option<u64>,
+        @cli.Command(value_name: "N", help: "BootstrapRS trial count (default: 8)")
+        num_trials: Option<u64>,
+        @cli.Command(value_name: "N", help: "MIPROv2 trial count (default: 12)")
+        max_trials: Option<u64>,
+        @cli.Command(value_name: "N", help: "SIMBA candidate count (default: 4)")
+        num_candidates: Option<u64>,
+        @cli.Command(value_name: "N", help: "GEPA generation budget (default: 4)")
+        max_generations: Option<u64>,
+        @cli.Command(value_name: "N", help: "GEPA metric-call budget (default: 60; 0 means unlimited)")
+        max_metric_calls: Option<u64>,
+        @cli.Command(value_name: "USD", help: "GEPA USD budget (default: 0.0; 0 means unlimited)")
+        max_usd: Option<f64>,
+    },
+    /// Compare two compiled program files.
+    Diff {
+        @cli.Command(positional: true, value_name: "LEFT", help: "First compiled program JSON")
+        left: str,
+        @cli.Command(positional: true, value_name: "RIGHT", help: "Second compiled program JSON")
+        right: str,
+    },
+    /// Export a compiled program as DSPy 3.5 state-only JSON.
+    ExportDspy {
+        @cli.Command(positional: true, value_name: "PROGRAM", help: "Compiled program JSON")
+        program: str,
+        @cli.Command(short: "o", value_name: "PATH", help: "Write state JSON to PATH instead of stdout")
+        output: Option<str>,
+        @cli.Command(value_name: "VER", help: "DSPy version in metadata (default: 3.5.1)")
+        dspy_version: Option<str>,
+    },
+    /// Show or clear entries in the LM response cache.
+    Cache {
+        @cli.Command(positional: true, value_name: "ACTION", help: "Cache action: stats or clear")
+        action: str,
+        @cli.Command(value_name: "PATH", help: "Path to assay.toml (default: assay.toml)")
+        config: Option<str>,
+        @cli.Command(value_name: "PATH", help: "SQLite cache database (default: lm.cache_db from assay.toml)")
+        db: Option<str>,
+    },
+}
+
+/// Error raised by a CLI command. The entry point prints it to stderr and exits 1.
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str
+}
+
+/// JSON report printed by `assay eval`.
+@derive(std.Json)
+pub struct EvalOutput {
+    pub program: str
+    pub metric: str
+    pub source: str
+    pub summary: assay.opt.EvalSummary
+    pub results: Vec<assay.opt.ExampleResult>
+}
+
+/// JSON report printed by `assay optimize`.
+@derive(std.Json)
+pub struct OptimizeOutput {
+    pub program: str
+    pub optimizer: str
+    pub out: str
+    pub baseline_score: f64
+    pub best_score: f64
+    pub validation: assay.opt.EvalSummary
+    pub trials: u64
+    pub metric_calls: u64
+    pub generations: u64
+    pub cost_usd: f64
+    pub resumed: bool
+}
+
+/// Internal arguments collected by the optimize subcommand.
+@derive(std.Json)
+struct OptimizeOptions {
+    config: Option<str>
+    train: Option<str>
+    val: Option<str>
+    metric: Option<str>
+    optimizer: Option<str>
+    out: Option<str>
+    checkpoint_db: Option<str>
+    run_id: Option<str>
+    resume: bool
+    seed: Option<u64>
+    threshold: Option<f64>
+    max_concurrency: Option<u64>
+    max_candidates: Option<u64>
+    num_trials: Option<u64>
+    max_trials: Option<u64>
+    num_candidates: Option<u64>
+    max_generations: Option<u64>
+    max_metric_calls: Option<u64>
+    max_usd: Option<f64>
+}

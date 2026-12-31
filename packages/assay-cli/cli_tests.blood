@@ -1,0 +1,549 @@
+namespace assay.cli
+
+const STUB_RESPONSE: str = r#"{"choices":[{"message":{"role":"assistant","content":"<department>technical</department>"}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":0}}}"#
+
+fn test_env() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("OPENAI_API_KEY", "sk-test")])?
+}
+
+fn test_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn test_jstr(v: std.json.Value, key: str) -> str {
+    test_jget(v, key).as_str() ?? ""
+}
+
+fn test_jf64(v: std.json.Value, key: str) -> f64 {
+    test_jget(v, key).as_f64() ?? -1.0
+}
+
+fn test_close(a: f64, b: f64) -> bool {
+    let d = a - b
+    let abs = if d < 0.0 { -d } else { d }
+    abs < 1e-9
+}
+
+fn project_toml(cache_db: str) -> str {
+    let lines = Vec.new<str>()
+    lines.push("[program]")
+    lines.push(r#"name = "ticket-router""#)
+    lines.push(r#"adapter = "xml""#)
+    lines.push("")
+    lines.push("[lm]")
+    lines.push(r#"provider = "openai""#)
+    lines.push(r#"model = "gpt-test""#)
+    lines.push(r#"base_url = "https://api.openai.test/v1""#)
+    lines.push("temperature = 0.0")
+    lines.push("max_concurrency = 2")
+    lines.push("rpm_limit = 0")
+    lines.push("tpm_limit = 0")
+    lines.push("cache_db = \"$cache_db\"")
+    lines.push("")
+    lines.push("[[modules]]")
+    lines.push(r#"id = "classify""#)
+    lines.push(r#"kind = "predict""#)
+    lines.push(r#"instruction = "Classify the customer ticket.""#)
+    lines.push("inputs = [")
+    lines.push(r#"  { name = "ticket", type = "string", desc = "Customer ticket text" }"#)
+    lines.push("]")
+    lines.push("outputs = [")
+    lines.push(r#"  { name = "department", type = "enum(billing,technical)", desc = "Target team" }"#)
+    lines.push("]")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn train_jsonl() -> str {
+    let lines = Vec.new<str>()
+    lines.push(r#"{"id":"tr1","inputs":{"ticket":"Refund my invoice"},"expected":{"department":"billing"}}"#)
+    lines.push(r#"{"id":"tr2","inputs":{"ticket":"App crashes on login"},"expected":{"department":"technical"}}"#)
+    lines.push(r#"{"id":"tr3","inputs":{"ticket":"Wrong charge on my card"},"expected":{"department":"billing"}}"#)
+    lines.push(r#"{"id":"tr4","inputs":{"ticket":"Cannot login to dashboard"},"expected":{"department":"technical"}}"#)
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn val_jsonl() -> str {
+    let lines = Vec.new<str>()
+    lines.push(r#"{"id":"va1","inputs":{"ticket":"Please refund my invoice"},"expected":{"department":"billing"}}"#)
+    lines.push(r#"{"id":"va2","inputs":{"ticket":"The app has a login bug"},"expected":{"department":"technical"}}"#)
+    lines.push(r#"{"id":"va3","inputs":{"ticket":"I see a wrong charge"},"expected":{"department":"billing"}}"#)
+    lines.push(r#"{"id":"va4","inputs":{"ticket":"Dashboard crashes with an error"},"expected":{"department":"technical"}}"#)
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn seed_project(cache_db: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("data")?
+    std.sys.Fs.make_dir_all(".assay")?
+    std.sys.Fs.write("assay.toml", std.bytes.of_str(project_toml(cache_db)))?
+    std.sys.Fs.write("data/train.jsonl", std.bytes.of_str(train_jsonl()))?
+    std.sys.Fs.write("data/val.jsonl", std.bytes.of_str(val_jsonl()))?
+}
+
+test "cli parses commands, help, and usage errors" {
+    let env = test_env()?
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert exec_words(["--help"]) == 0
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("init")
+        assert help.contains("export-dspy")
+        assert help.contains("cache")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["--version"]) == 0
+        let version = std.sys.Stdio.Capture.stdout_text()?
+        assert version.contains("assay 0.1.0")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["eval", "--help"]) == 0
+        let eval_help = std.sys.Stdio.Capture.stdout_text()?
+        assert eval_help.contains("--metric")
+        assert eval_help.contains("--verbose")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["bogus"]) == 2
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["cache"]) == 2
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+    }
+}
+
+test "init creates starter project and refuses overwrite" {
+    let env = test_env()?
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert exec_words(["init", "/proj"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("initialized /proj")
+        let toml = std.sys.Fs.read_text("/proj/assay.toml")?
+        let spec = assay.core.parse_program_toml(toml)?
+        assert spec.name == "ticket-router"
+        assert spec.modules.len() == 1
+        assert spec.modules[0].id == "classify"
+        let train = assay.core.load_jsonl(std.sys.Fs.read_text("/proj/data/train.jsonl")?)?
+        let val = assay.core.load_jsonl(std.sys.Fs.read_text("/proj/data/val.jsonl")?)?
+        assert train.len() == 4 && val.len() == 4
+        assert std.sys.Fs.exists("/proj/.assay")?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["init", "/proj"]) == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("refusing to overwrite")
+        assert err.contains("assay.toml")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write("/proj/assay.toml", std.bytes.of_str("# old\n"))?
+        assert exec_words(["init", "--force", "/proj"]) == 0
+        let refreshed = std.sys.Fs.read_text("/proj/assay.toml")?
+        assert refreshed.contains("ticket-router")
+    }
+}
+
+test "run evaluates inputs from flag, file, and stdin" {
+    let env = test_env()?
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        seed_project("")?
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, STUB_RESPONSE)
+        assert exec_words(["run", "--input", r#"{"ticket":"Refund my invoice"}"#]) == 0
+        let first = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        let outputs = test_jget(first, "outputs")
+        assert test_jstr(outputs, "department") == "technical"
+        assert http.ClientStubCtrl.request_count() == 1
+        let recorded = http.ClientStubCtrl.requests()
+        assert (recorded[0].headers.get("authorization") ?? "") == "Bearer sk-test"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Fs.write("/input.json", std.bytes.of_str(r#"{"ticket":"App crashes"}"#))?
+        assert exec_words(["run", "--input-file", "/input.json"]) == 0
+        let second = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(test_jget(second, "outputs"), "department") == "technical"
+        assert http.ClientStubCtrl.request_count() == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(r#"{"ticket":"Login bug"}"#)
+        assert exec_words(["run"]) == 0
+        let third = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(test_jget(third, "outputs"), "department") == "technical"
+        assert http.ClientStubCtrl.request_count() == 3
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["run", "--input", "[]"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("JSON object")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["run", "--input", "{}", "--input-file", "/input.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("only one")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["run", "--compiled", "/missing.json", "--input", "{}"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot read")
+    }
+}
+
+test "eval reports summary, uses cache, and cache commands clear it" {
+    let env = test_env()?
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        seed_project("/cache.sqlite")?
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, STUB_RESPONSE)
+        assert exec_words(["eval", "--verbose"]) == 0
+        let report = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(report.clone(), "source") == "baseline"
+        assert test_jstr(report.clone(), "metric") == "exact_match:field=department"
+        let summary = test_jget(report.clone(), "summary")
+        assert test_jget(summary.clone(), "count").as_u64() == .Some(4)
+        assert test_close(test_jf64(summary.clone(), "mean_score"), 0.5)
+        assert test_close(test_jf64(summary, "pass_rate"), 0.5)
+        let results = test_jget(report, "results")
+        assert results.len() == 4
+        let second_result = results.at(1)?
+        assert test_jstr(second_result, "example_id") == "va2"
+        assert http.ClientStubCtrl.request_count() == 4
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["eval"]) == 0
+        let cached = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jget(cached.clone(), "results").len() == 0
+        assert test_close(test_jf64(test_jget(cached.clone(), "summary"), "mean_score"), 0.5)
+        assert test_close(test_jf64(test_jget(cached, "summary"), "mean_score"), 0.5)
+        assert http.ClientStubCtrl.request_count() == 4
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["cache", "stats"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("/cache.sqlite: 4 entries")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["cache", "clear", "--db", "/cache.sqlite"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("removed 4 entries")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["cache", "stats", "--db", "/cache.sqlite"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("0 entries")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["cache", "stats", "--db", "/missing.sqlite"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("0 entries")
+        assert !std.sys.Fs.exists("/missing.sqlite")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["cache", "bogus", "--db", "/cache.sqlite"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown cache action")
+    }
+}
+
+test "optimize bootstrap_few_shot writes compiled state and resumes" {
+    let env = test_env()?
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        seed_project("")?
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, STUB_RESPONSE)
+        assert exec_words(["optimize", "--optimizer", "bootstrap_few_shot", "--out", "/out/bfs.json", "--checkpoint-db", "/runs/bfs.sqlite", "--run-id", "cli-bfs", "--max-candidates", "2", "--seed", "7"]) == 0
+        let first = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(first.clone(), "optimizer") == "bootstrap_few_shot"
+        assert test_jstr(first.clone(), "out") == "/out/bfs.json"
+        assert test_close(test_jf64(first.clone(), "baseline_score"), 0.5)
+        assert test_close(test_jf64(first.clone(), "best_score"), 0.5)
+        assert test_jget(first.clone(), "trials").as_u64() == .Some(2)
+        assert test_jget(first, "resumed").as_bool() == .Some(false)
+        let compiled = assay.core.compiled_from_json(std.sys.Fs.read_text("/out/bfs.json")?)?
+        assert compiled.optimizer == "bootstrap_few_shot"
+        let run = assay.lm.load_run("/runs/bfs.sqlite", "cli-bfs")?
+        match run {
+            .Some(record) => assert record.optimizer == "bootstrap_few_shot",
+            .None => assert false,
+        }
+        assert assay.lm.load_trials("/runs/bfs.sqlite", "cli-bfs")?.len() == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["optimize", "--optimizer", "bootstrap_few_shot", "--out", "/out/bfs2.json", "--checkpoint-db", "/runs/bfs.sqlite", "--run-id", "cli-bfs", "--max-candidates", "3", "--seed", "7", "--resume"]) == 0
+        let second = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jget(second.clone(), "trials").as_u64() == .Some(3)
+        assert test_jget(second, "resumed").as_bool() == .Some(true)
+        assert std.sys.Fs.exists("/out/bfs2.json")?
+        assert assay.lm.load_trials("/runs/bfs.sqlite", "cli-bfs")?.len() == 3
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["eval", "--compiled", "/out/bfs2.json", "--verbose"]) == 0
+        let explicit = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(explicit.clone(), "source") == "/out/bfs2.json"
+        assert test_close(test_jf64(test_jget(explicit.clone(), "summary"), "mean_score"), 0.5)
+        assert test_jget(explicit, "results").len() == 4
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let compiled_text = std.sys.Fs.read_text("/out/bfs2.json")?
+        std.sys.Fs.write("compiled.json", std.bytes.of_str(compiled_text))?
+        assert exec_words(["run", "--input", r#"{"ticket":"Refund my invoice"}"#]) == 0
+        let run_out = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(test_jget(run_out, "outputs"), "department") == "technical"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["eval"]) == 0
+        let default_eval = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(default_eval.clone(), "source") == "compiled.json"
+        assert test_close(test_jf64(test_jget(default_eval, "summary"), "mean_score"), 0.5)
+    }
+}
+
+test "optimize dispatches all other optimizers" {
+    let env = test_env()?
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        seed_project("")?
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, STUB_RESPONSE)
+
+        assert exec_words(["optimize", "--optimizer", "bootstrap_rs", "--num-trials", "2", "--out", "/out/brs.json", "--checkpoint-db", "/runs/brs.sqlite", "--seed", "3"]) == 0
+        let brs = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(brs.clone(), "optimizer") == "bootstrap_random_search"
+        assert test_jget(brs, "trials").as_u64() == .Some(2)
+        assert assay.core.compiled_from_json(std.sys.Fs.read_text("/out/brs.json")?)?.optimizer == "bootstrap_random_search"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert exec_words(["optimize", "--optimizer", "mipro_v2", "--max-trials", "2", "--out", "/out/mipro.json", "--checkpoint-db", "/runs/mipro.sqlite", "--seed", "5"]) == 0
+        let mipro = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(mipro.clone(), "optimizer") == "mipro_v2"
+        assert test_jget(mipro, "trials").as_u64() == .Some(2)
+        assert assay.core.compiled_from_json(std.sys.Fs.read_text("/out/mipro.json")?)?.optimizer == "mipro_v2"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert exec_words(["optimize", "--optimizer", "gepa", "--max-generations", "1", "--max-metric-calls", "40", "--out", "/out/gepa.json", "--checkpoint-db", "/runs/gepa.sqlite", "--seed", "7"]) == 0
+        let gepa = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(gepa.clone(), "optimizer") == "gepa"
+        assert test_jget(gepa.clone(), "generations").as_u64() == .Some(1)
+        assert test_jget(gepa, "trials").as_u64() == .Some(2)
+        assert assay.core.compiled_from_json(std.sys.Fs.read_text("/out/gepa.json")?)?.optimizer == "gepa"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert exec_words(["optimize", "--optimizer", "simba", "--num-candidates", "2", "--out", "/out/simba.json", "--checkpoint-db", "/runs/simba.sqlite", "--seed", "11"]) == 0
+        let simba = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert test_jstr(simba.clone(), "optimizer") == "simba"
+        assert (test_jget(simba, "trials").as_u64() ?? 0) >= 2
+        assert assay.core.compiled_from_json(std.sys.Fs.read_text("/out/simba.json")?)?.optimizer == "simba"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let base_config = project_toml("")
+        let reflection_config = "${base_config}[reflection_lm]\nprovider = \"openai\"\nmodel = \"gpt-reflect\"\nbase_url = \"https://api.openai.test/v1\"\n"
+        std.sys.Fs.write("/reflection.toml", std.bytes.of_str(reflection_config))?
+        assert exec_words(["optimize", "--config", "/reflection.toml", "--optimizer", "mipro_v2", "--max-trials", "1", "--out", "/out/reflect.json", "--checkpoint-db", "/runs/reflect.sqlite"]) == 0
+        let recorded = http.ClientStubCtrl.requests()
+        let found_reflection_model = false
+        for request in recorded {
+            match request.body.clone() {
+                .Json { data } => {
+                    let parsed = std.json.Value.parse(data)?
+                    if test_jstr(parsed, "model") == "gpt-reflect" {
+                        found_reflection_model = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        assert found_reflection_model
+        assert assay.core.compiled_from_json(std.sys.Fs.read_text("/out/reflect.json")?)?.optimizer == "mipro_v2"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert exec_words(["optimize", "--optimizer", "mystery", "--out", "/out/bad.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown optimizer")
+    }
+}
+
+test "diff compares compiled programs and reports identical files" {
+    let env = test_env()?
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let spec = assay.core.parse_program_toml(project_toml(""))?
+        let base = assay.core.baseline_program(spec)
+        let di = Map.new<str, std.json.Value>()
+        di.insert("ticket", std.json.Value.Str { value: "Refund my invoice" })
+        let dz = Map.new<str, std.json.Value>()
+        dz.insert("department", std.json.Value.Str { value: "billing" })
+        let demos = Vec.new<assay.core.Demo>()
+        demos.push(assay.core.Demo { inputs: di, outputs: dz, rationale: Option.None, score: 1.0 })
+        let modules = Vec.new<assay.core.ModuleState>()
+        modules.push(assay.core.ModuleState {
+            module_id: "classify",
+            instruction: "Classify billing or technical tickets.",
+            demos: demos,
+            signature: base.modules[0].signature.clone(),
+        })
+        let modified = assay.core.CompiledProgram {
+            name: base.name.clone(),
+            adapter: base.adapter.clone(),
+            modules: modules,
+            optimizer: "bootstrap_few_shot",
+            baseline_score: 0.5,
+            best_score: 0.75,
+            history: base.history.clone(),
+        }
+        let attr_modules = Vec.new<assay.core.ModuleState>()
+        attr_modules.push(assay.core.ModuleState {
+            module_id: "classify",
+            instruction: "Classify the customer ticket.",
+            demos: Vec.new<assay.core.Demo>(),
+            signature: Option.None,
+        })
+        let history = Vec.new<f64>()
+        history.push(0.25)
+        history.push(0.5)
+        let attrs = assay.core.CompiledProgram {
+            name: base.name.clone(),
+            adapter: "json",
+            modules: attr_modules,
+            optimizer: base.optimizer.clone(),
+            baseline_score: base.baseline_score,
+            best_score: base.best_score,
+            history: history,
+        }
+        let mod_a = assay.core.ModuleState { module_id: "a", instruction: "A", demos: Vec.new<assay.core.Demo>(), signature: Option.None }
+        let mod_b = assay.core.ModuleState { module_id: "b", instruction: "B", demos: Vec.new<assay.core.Demo>(), signature: Option.None }
+        let left_modules = Vec.new<assay.core.ModuleState>()
+        left_modules.push(mod_a.clone())
+        left_modules.push(mod_b.clone())
+        let right_modules = Vec.new<assay.core.ModuleState>()
+        right_modules.push(mod_b.clone())
+        right_modules.push(mod_a.clone())
+        let order_left = assay.core.CompiledProgram {
+            name: "multi",
+            adapter: "xml",
+            modules: left_modules,
+            optimizer: "none",
+            baseline_score: 0.0,
+            best_score: 0.0,
+            history: Vec.new<f64>(),
+        }
+        let order_right = assay.core.CompiledProgram {
+            name: "multi",
+            adapter: "xml",
+            modules: right_modules,
+            optimizer: "none",
+            baseline_score: 0.0,
+            best_score: 0.0,
+            history: Vec.new<f64>(),
+        }
+        std.sys.Fs.write("/base.json", std.bytes.of_str(assay.core.compiled_to_json(base)))?
+        std.sys.Fs.write("/mod.json", std.bytes.of_str(assay.core.compiled_to_json(modified)))?
+        std.sys.Fs.write("/attrs.json", std.bytes.of_str(assay.core.compiled_to_json(attrs)))?
+        std.sys.Fs.write("/order-left.json", std.bytes.of_str(assay.core.compiled_to_json(order_left)))?
+        std.sys.Fs.write("/order-right.json", std.bytes.of_str(assay.core.compiled_to_json(order_right)))?
+        assert exec_words(["diff", "/base.json", "/mod.json"]) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("optimizer: none -> bootstrap_few_shot")
+        assert text.contains("best_score: 0.0 -> 0.75")
+        assert text.contains("- Classify the customer ticket.")
+        assert text.contains("+ Classify billing or technical tickets.")
+        assert text.contains("demos: 0 -> 1 (1 added, 0 removed)")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["diff", "/base.json", "/attrs.json"]) == 0
+        let attrs_text = std.sys.Stdio.Capture.stdout_text()?
+        assert attrs_text.contains("adapter: xml -> json")
+        assert attrs_text.contains("history: [] -> [0.25, 0.5]")
+        assert attrs_text.contains("signature:")
+        assert !attrs_text.contains("identical")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["diff", "/order-left.json", "/order-right.json"]) == 0
+        let order_text = std.sys.Stdio.Capture.stdout_text()?
+        assert order_text.contains("module order: [a, b] -> [b, a]")
+        assert !order_text.contains("identical")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["diff", "/base.json", "/base.json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("identical")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["diff", "/base.json", "/missing.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot read")
+    }
+}
+
+test "cli reports configuration, dataset, metric, key, and state errors" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        seed_project("")?
+        assert exec_words(["run", "--input", r#"{"ticket":"Refund my invoice"}"#]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot resolve API key")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["eval", "--config", "/missing.toml"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot read")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write("/bad.toml", std.bytes.of_str("not a config"))?
+        assert exec_words(["eval", "--config", "/bad.toml"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid program spec")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write("/bad.json", std.bytes.of_str("{}"))?
+        assert exec_words(["run", "--compiled", "/bad.json", "--input", r#"{"ticket":"x"}"#]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid compiled program")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write("/bad.jsonl", std.bytes.of_str("{\"id\":\"x\"}\n"))?
+        assert exec_words(["eval", "--config", "assay.toml", "--data", "/bad.jsonl"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid dataset")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["eval", "--config", "assay.toml", "--metric", "bogus"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid metric")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["cache", "stats"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no cache database configured")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let base_config = project_toml("")
+        let bad_reflection = "${base_config}[reflection_lm]\nprovider = \"anthropic\"\nmodel = \"claude-x\"\n"
+        std.sys.Fs.write("/bad-reflection.toml", std.bytes.of_str(bad_reflection))?
+        assert exec_words(["optimize", "--config", "/bad-reflection.toml", "--out", "/out/nope.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("reflection_lm")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["export-dspy", "/bad.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid compiled program")
+    }
+}
+
+test "eval prints its report and exits nonzero when examples fail" {
+    let env = test_env()?
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        seed_project("")?
+        std.sys.Fs.write("/one.jsonl", std.bytes.of_str("{\"id\":\"ex1\",\"inputs\":{\"ticket\":\"Refund invoice\"},\"expected\":{\"department\":\"billing\"}}\n"))?
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 401, r#"{"error":{"message":"invalid api key"}}"#)
+        assert exec_words(["eval", "--data", "/one.jsonl"]) == 1
+        let report = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        let summary = test_jget(report, "summary")
+        assert test_jget(summary.clone(), "count").as_u64() == .Some(1)
+        assert test_jget(summary, "errors").as_u64() == .Some(1)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("1 of 1 example(s) failed")
+    }
+}
+
+test "export-dspy writes state to stdout and file" {
+    let env = test_env()?
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let spec = assay.core.parse_program_toml(project_toml(""))?
+        let base = assay.core.baseline_program(spec)
+        std.sys.Fs.write("/compiled.json", std.bytes.of_str(assay.core.compiled_to_json(base)))?
+        assert exec_words(["export-dspy", "/compiled.json"]) == 0
+        let state = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        let versions = test_jget(test_jget(state.clone(), "metadata"), "dependency_versions")
+        assert test_jstr(versions, "dspy") == "3.5.1"
+        let classify = test_jget(state, "classify")
+        assert test_jstr(test_jget(classify.clone(), "signature"), "instructions") == "Classify the customer ticket."
+        assert test_jget(classify, "demos").len() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["export-dspy", "/compiled.json", "-o", "/exports/state.json", "--dspy-version", "3.5.9"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let file_state = std.json.Value.parse(std.sys.Fs.read_text("/exports/state.json")?)?
+        let file_versions = test_jget(test_jget(file_state, "metadata"), "dependency_versions")
+        assert test_jstr(file_versions, "dspy") == "3.5.9"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["export-dspy", "/missing.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot read")
+    }
+}

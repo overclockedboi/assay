@@ -75,19 +75,62 @@ may change without notice.
     capture, `Scorer.Metric` (`llm_judge`) and `Scorer.MetricExec` (`exec`), BootstrapFewShot/
     BootstrapRS resume and corrupt-checkpoint rejection, MIPROv2 resume, GEPA
     frontier/lineage/budgets and resume, and SIMBA winning demos/synthesis/resume.
-- Workspace dependencies locked for `http`, `bsqlite`, `html`, `schedule`, `tls`, and `tls.io`,
-  with transitive grants in `workspace.blood`.
+- `assay.cli` package (`packages/assay-cli`, namespace `assay.cli`, entry `assay.cli.main`, deps
+  `assay.core`, `assay.metrics`, `assay.opt`, `assay.lm`, `http`, `tls`):
+  - `@derive(cli.Command)` interface for `assay init`, `run`, `eval`, `optimize`, `diff`,
+    `export-dspy`, and `cache stats|clear`, including help/version and exit codes `0`/`1`/`2`.
+  - `init` writes a starter `assay.toml` (ticket-router), sample train/validation datasets, and
+    `.assay/`, refusing overwrites without `--force`.
+  - `run` evaluates one input from `--input`, `--input-file`, or stdin and prints `RunResult`
+    JSON; `eval` prints a JSON report with `summary` and optional verbose per-example results,
+    and exits `1` with an `assay: N of M example(s) failed` stderr notice while still printing
+    the report when any example fails.
+  - `optimize` dispatches `bootstrap_few_shot`, `bootstrap_rs` (stored as
+    `bootstrap_random_search`), `mipro_v2`, `gepa`, and `simba`, maps common flags
+    (`--seed`, `--threshold`, `--max-concurrency`, `--checkpoint-db`, `--run-id`, `--resume`,
+    `--out`) and optimizer knobs (`--max-candidates`, `--num-trials`, `--max-trials`,
+    `--num-candidates`, `--max-generations`, `--max-metric-calls`, `--max-usd`) to optimizer
+    configs, rejects `[reflection_lm]` connection settings (`provider`, `base_url`,
+    `api_key_env`) that differ from `[lm]` while allowing a different reflection model and
+    temperature, writes compiled JSON, and prints a JSON summary.
+  - `diff` compares program, adapter, optimizer, scores, history, module order, module
+    instructions, demos, and signatures, or prints `identical`; `export-dspy` writes
+    DSPy 3.5 state-only JSON to stdout or `-o`; `cache stats|clear` reports or clears SQLite
+    cache entries without creating a missing database.
+  - Live wrappers provide `http.Client.Host` plus `tls.Unaudited` in `main`, resolve API keys
+    with `assay.lm.resolve_api_key`, provide `LmClient.Live`, `Scorer.MetricExec`, and
+    `ToolRunner.Disabled`, and create cache/checkpoint parent directories. Blood's default
+    HTTP client rejects plain `http://`, so the CLI is HTTPS-only by default.
+  - Ten offline tests (`cli_tests.blood`) exercise all commands, `eval` failure exit, explicit
+    and default compiled programs, `reflection_lm` match/mismatch handling, full diff fields,
+    and config/dataset/metric/API-key/compiled-state/cache errors through `exec_words` with
+    `MemFs`, `Clock.Fixed`, `Env.Fixed`, `Stdio.Capture`, `Process.Test`,
+    `Tasks.Deterministic`, and `http.Client.Stub`; no live provider calls are made.
+- Workspace dependencies locked for `http`, `bsqlite`, `html`, `schedule`, `tls`, and `tls.io`.
+  `tls` is a direct `.Fs`-capped dependency of `assay.lm` and `assay.cli`; workspace grants cover
+  `http`'s `schedule` and `tls.io` transitive dependencies, and `package.lock` pins `tls` to
+  the toolchain tag.
+- Local mock-server benchmark scripts and measured Assay vs DSPy 3.5.1 overhead results in
+  `benchmarks/` and README Speed (`docs/widgets/` charts).
 - Open-source project files: README, roadmap, contributing guide, code of conduct, security
   policy, CI workflow, lint config, issue templates, and MIT license.
 - Blood workspace pinned to toolchain `0.0.28` with locked first-party dependencies.
 
 ### Not yet available
 
-- CLI, TUI, C ABI, Python wrapper, benchmarks, examples, and `SKILL.md`. See [PLAN.md](PLAN.md).
-- Live-provider integration tests (all LM and optimizer tests use offline stubs, scripted LMs,
-  and unit inputs), and live optimizer quality measurements.
+- TUI dashboard, C ABI/shared library, Python wrapper, examples, and `SKILL.md`. See
+  [PLAN.md](PLAN.md).
+- Live-provider integration tests (all LM, optimizer, and CLI tests use offline stubs,
+  scripted LMs, and unit inputs), and live optimizer quality measurements.
 - Optimizer coverage is single-module only; GEPA's `max_usd` is checked between calls rather
   than reserved before the run (baseline, reflection, or candidate evaluation can cross it),
   checkpoint/trial/Pareto writes are separate SQL statements rather than one transaction, and
   reflection/proposal helpers have deterministic fallbacks.
+- CLI defaults to HTTPS-only transport (plain `http://` URLs are refused by Blood's HTTP
+  client); `eval` prints its JSON report even when per-example errors occur (it exits `1` and
+  reports the failed count on stderr); `[reflection_lm]` in the CLI must share `provider`,
+  `base_url`, and `api_key_env` with `[lm]`; relative paths resolve from the current working
+  directory; live commands resolve the API key before cache hits; local cache hits do not
+  populate provider-reported `cached_tokens`/`cache_hit_rate`; `--threshold` sets the
+  optimizer threshold only.
 - Numeric `Retry-After` only; Blood TLS is pre-alpha and unaudited.

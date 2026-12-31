@@ -180,19 +180,93 @@ Known limits of `assay-opt`:
 - Optimizers have not been run against live providers in CI, and progress callbacks are not
   invoked from worker threads.
 
+### `packages/assay-cli` (namespace `assay.cli`, entry `assay.cli.main`)
+
+`assay` is the native command-line front end over `assay.core`, `assay.metrics`, `assay.lm`,
+and `assay.opt`. It uses `@derive(cli.Command)` for parsing, help, and version output, and
+provides the live layers (`http.Client.Host`, `tls.Unaudited`, `assay.lm.LmClient.Live`,
+`assay.opt.Scorer.MetricExec`, `assay.core.ToolRunner.Disabled`) from `main`.
+
+| Command | What it does |
+|---|---|
+| `assay init [DIR] [--force]` | Writes starter `assay.toml` (ticket-router, OpenAI gpt-4o-mini, XML adapter), `data/train.jsonl`, `data/val.jsonl`, and `.assay/`. Refuses to overwrite existing files without `--force`. |
+| `assay run [--config PATH] [--compiled PATH] [--input JSON \| --input-file PATH]` | Runs one input (default stdin) and prints `RunResult` JSON. Uses `compiled.json` when present and `--compiled` is omitted, otherwise the baseline program. |
+| `assay eval [--config PATH] [--data PATH] [--compiled PATH] [--metric SPEC] [--max-concurrency N] [--verbose]` | Evaluates a JSONL dataset (default `data/val.jsonl`) with `assay.opt.evaluate`. Prints JSON with `program`, `metric`, `source`, `summary`, and `results` (empty unless `--verbose`). |
+| `assay optimize ...` | Runs one optimizer and writes compiled program JSON. Prints a JSON summary (`program`, canonical `optimizer`, `out`, `baseline_score`, `best_score`, `validation`, `trials`, `metric_calls`, `generations`, `cost_usd`, `resumed`). |
+| `assay diff LEFT RIGHT` | Compares two compiled JSON files: program, adapter, optimizer, scores, history, module order, module instructions, demos, and signatures; prints `identical` when equal. |
+| `assay export-dspy PROGRAM [-o PATH] [--dspy-version VER]` | Writes DSPy 3.5 state-only JSON to stdout or `-o` file (default version `3.5.1`). |
+| `assay cache stats\|clear [--config PATH] [--db PATH]` | Reports or clears `cache_entries`; the DB comes from `--db` or `lm.cache_db` in config (default `.assay/cache.sqlite` from `init`). A missing DB reports `0 entries` / `removed 0 entries` without creating a file. |
+
+Defaults and behavior:
+
+- `--config` defaults to `assay.toml`; `--compiled` defaults to `compiled.json` when that file
+  exists, otherwise the baseline program; `--data` defaults to `data/val.jsonl`. Relative paths
+  in config values and flags resolve from the current working directory.
+- The default metric is `exact_match:field=<first module output>`; use `--metric` for any
+  `assay.metrics.parse_metric_config` spec.
+- `--max-concurrency` overrides `lm.max_concurrency`; the evaluator clamps workers to 1-64 and
+  a CLI value of `0` maps to 1.
+- `optimize` defaults: `--optimizer bootstrap_few_shot`, `--train data/train.jsonl`, `--val
+  data/val.jsonl`, `--out compiled.json`, `--checkpoint-db .assay/runs.sqlite`. Accepted
+  optimizer names are `bootstrap_few_shot`, `bootstrap_rs` (stored as
+  `bootstrap_random_search`), `mipro_v2`, `gepa`, and `simba`, plus aliases `fewshot`,
+  `bootstrap-few-shot`, `bootstrap-rs`, `bootstrap_random_search`, `mipro`, and `mipro-v2`.
+  Knobs map to optimizer config fields: `--max-candidates` (BootstrapFewShot), `--num-trials`
+  (BootstrapRS), `--max-trials` (MIPROv2), `--num-candidates` (SIMBA), and `--max-generations`
+  / `--max-metric-calls` / `--max-usd` (GEPA). `--seed` defaults to 0, `--threshold` (0-1,
+  clamped) sets the optimizer pass threshold (not the metric threshold), and `--run-id`
+  defaults to `<program>:<canonical optimizer>`. `--resume` continues that run id from
+  `--checkpoint-db`. The compiled program is always written to `--out`. If `[reflection_lm]`
+  is present, its `provider`, `base_url`, and `api_key_env` must match `[lm]`; the reflection
+  model and temperature are forwarded through the single `LmClient.Live` layer. Mismatched
+  connection settings make `optimize` exit `1` with an `assay: reflection_lm ...` error.
+- `init` records `cache_db = ".assay/cache.sqlite"`; `run`, `eval`, and `optimize` create
+  parent directories for cache and checkpoint paths when needed.
+- Exit codes: `0` on success (including `--help`/`--version` and `eval` with no per-example
+  failures), `1` on command failures (bad config/dataset/compiled file, missing API key,
+  optimizer failure) or when `eval` records errors in `summary.errors`, and `2` on CLI usage
+  errors. On per-example failures `eval` still prints its JSON report and writes
+  `assay: N of M example(s) failed` to stderr. Command errors go to stderr as `assay: ...`.
+- Live transport: the entry point provides `http.Client.Host` plus `tls.Unaudited`, resolves
+  the provider key with `assay.lm.resolve_api_key`, and uses `assay.opt.Scorer.MetricExec`
+  and `assay.core.ToolRunner.Disabled`. Blood's HTTP client defaults reject plain `http://`
+  URLs (HTTPS only); the local benchmark build noted under Speed enables loopback HTTP.
+- Local response-cache hits are served before HTTP, but the stored response's
+  `cached_tokens` is provider-reported, so `summary.cache_hit_rate` is not a local cache-hit
+  ratio; use `cache stats` for entry counts.
+
+Known limits of `assay-cli`:
+
+- Ten offline tests (`cli_tests.blood`) call `exec_words` under `MemFs`, `Clock.Fixed`,
+  `Env.Fixed`, `Stdio.Capture`, `Process.Test`, `Tasks.Deterministic`, and
+  `http.Client.Stub`. They cover parsing/help/version/usage errors, `init` and `--force`,
+  `run` from flag/file/stdin and error cases, `eval` summary/verbose/failure-exit/cache and
+  cache commands, dispatch of all five optimizers, BootstrapFewShot checkpoint/resume,
+  `reflection_lm` match/mismatch handling, explicit `--compiled` and default `compiled.json`,
+  unknown optimizer handling, config/dataset/metric/key/compiled-state errors, `diff`
+  (adapter, history, signatures, module order), and `export-dspy`. No live provider calls are
+  made in tests.
+- There is no TUI dashboard, C ABI/FFI library, or Python wrapper yet.
+- Optimizers still optimize only the first module, inherited from `assay-opt`.
+- `eval` writes its JSON report, adds `assay: N of M example(s) failed` to stderr, and exits `1`
+  when per-example LM/scorer errors are recorded; machine consumers should check `summary.errors`.
+- Live commands resolve the provider API key before evaluating, so a cache-only `eval` still
+  needs the environment variable; `[reflection_lm]` must share `provider`, `base_url`, and
+  `api_key_env` with `[lm]` (only model and temperature may differ).
+
 ## Not built yet
 
 | Component | Status |
 |---|---|
-| `packages/assay-cli` (`init`, `run`, `eval`, `optimize`, `diff`, `export-dspy`, `cache`) | Planned |
+| `packages/assay-cli` TUI dashboard | Planned |
 | `packages/assay-ffi` and `python/assay_opt` ctypes bridge | Planned |
-| `benchmarks/`, `examples/`, `SKILL.md` | Planned |
+| `examples/` and `SKILL.md` | Planned |
 
 See [PLAN.md](PLAN.md) for the full roadmap and design notes. Known limits of the current code
 are listed there too: LM provider codecs and optimizers are tested offline, numeric
 `Retry-After` only, optimizers target the first module only, GEPA's `max_usd` is checked
-between calls rather than reserved up front, and checkpoint/trial/Pareto writes are not one
-transaction.
+between calls rather than reserved up front, checkpoint/trial/Pareto writes are not one
+transaction, and the CLI defaults to HTTPS-only transport.
 
 ## Requirements
 
@@ -207,7 +281,7 @@ blood --version   # blood 0.0.28 (...)
 
 ## Quick start
 
-There is no CLI binary yet. Run the checks and tests from the repository root:
+Run the checks and tests, then build the CLI from the repository root:
 
 ```sh
 git clone https://github.com/overclockedboi/assay.git
@@ -217,12 +291,25 @@ blood pkg fetch
 blood check
 blood lint
 blood test
+blood build assay.cli.main -o ./assay
+
+./assay --version
+./assay init ./demo
+# Set OPENAI_API_KEY (and point [lm].base_url at an HTTPS endpoint), then:
+cd ./demo
+../assay eval
 ```
 
+CLI relative paths (`assay.toml`, `data/...`, `compiled.json`, `--out`, cache and checkpoint
+DBs) resolve from the current working directory, so run project commands from inside the
+project directory and use `../assay` for the binary outside it.
+
 Expected result: `blood check` is clean, `blood lint` exits 0 (only advice-level findings such
-as `needless_clone` remain), and all 43 tests pass: 10 in `assay.core`, 8 in `assay.metrics`,
-12 in `assay.lm`, and 13 in `assay.opt`. No network, API keys, or external processes beyond the
-offline shell commands in the exec metric test are needed.
+as `needless_clone` remain), and all 53 tests pass: 10 in `assay.core`, 8 in `assay.metrics`,
+12 in `assay.lm`, 13 in `assay.opt`, and 10 in `assay.cli`. No network, API keys, or external
+processes beyond the offline shell commands in the exec metric test are needed for the
+checks; `run`, `eval`, and `optimize` need a provider API key and a reachable HTTPS endpoint
+unless you use test layers or a stub.
 
 ## Speed
 
@@ -252,7 +339,7 @@ scripts are in `benchmarks/` (`mock_llm.py`, `dspy_eval.py`, `run_bench.py`, `ma
 
 ```text
 assay/
-├── workspace.blood          # Workspace members, toolchain pin (0.0.28), and dependency grants
+├── workspace.blood          # Workspace members, toolchain pin (0.0.28), and transitive dependency grants
 ├── package.lock             # Locked first-party deps (bsqlite, csv, html, http, regex, schedule, tls, tls.io, toml)
 ├── blood-lint.json          # Lint configuration
 ├── packages/
@@ -270,22 +357,31 @@ assay/
 │   │   ├── metrics.blood    # Pure metrics, LLM judge, exec metric
 │   │   └── metrics_tests.blood # 8 offline tests
 │   ├── assay-lm/
-│   │   ├── package.blood    # name: assay.lm, deps: http, bsqlite
+│   │   ├── package.blood    # name: assay.lm, deps: http, tls, bsqlite
 │   │   ├── codecs.blood     # OpenAI-compatible, Anthropic, Gemini codecs
 │   │   ├── control.blood    # Rate limiter, backoff, pricing, cache keys
 │   │   ├── store.blood      # SQLite cache and run store
 │   │   ├── live.blood       # LmClient.Live HTTP layer
 │   │   └── lm_tests.blood   # 12 offline tests
-│   └── assay-opt/
-│       ├── package.blood    # name: assay.opt, deps: core, metrics, lm
-│       ├── types.blood      # Scorer, configs, result types
-│       ├── evaluator.blood  # Bounded-concurrency evaluator and summaries
-│       ├── common.blood     # RNG, demos, reflection prompts, checkpoint helpers
-│       ├── bootstrap.blood  # BootstrapFewShot and BootstrapRS
-│       ├── mipro.blood      # MIPROv2 with categorical TPE
-│       ├── gepa.blood       # GEPA frontier, reflection, budgets
-│       ├── simba.blood      # SIMBA variance mining and rule synthesis
-│       └── opt_tests.blood  # 13 offline tests
+│   ├── assay-opt/
+│   │   ├── package.blood    # name: assay.opt, deps: core, metrics, lm
+│   │   ├── types.blood      # Scorer, configs, result types
+│   │   ├── evaluator.blood  # Bounded-concurrency evaluator and summaries
+│   │   ├── common.blood     # RNG, demos, reflection prompts, checkpoint helpers
+│   │   ├── bootstrap.blood  # BootstrapFewShot and BootstrapRS
+│   │   ├── mipro.blood      # MIPROv2 with categorical TPE
+│   │   ├── gepa.blood       # GEPA frontier, reflection, budgets
+│   │   ├── simba.blood      # SIMBA variance mining and rule synthesis
+│   │   └── opt_tests.blood  # 13 offline tests
+│   └── assay-cli/
+│       ├── package.blood    # name: assay.cli, entry: assay.cli.main, deps: core, metrics, opt, lm, http, tls
+│       ├── types.blood      # @derive(cli.Command) enum, output and error types
+│       ├── project.blood    # file/dataset helpers and init, diff, export-dspy, cache
+│       ├── commands.blood   # dispatch, exec_words, live run/eval/optimize
+│       ├── main.blood       # entry providing http.Client.Host + tls.Unaudited
+│       └── cli_tests.blood  # 10 offline CLI tests
+├── benchmarks/              # Local mock-server benchmark scripts and results
+├── docs/widgets/            # Speed charts
 ├── PLAN.md                  # Roadmap and design notes
 ├── CONTRIBUTING.md
 ├── CODE_OF_CONDUCT.md
@@ -394,7 +490,7 @@ Assay does not support DSPy whole-program pickle directories. Field prefixes are
 ## Design notes
 
 - **Blood 0.0.28 facts used here:** JSON comes from `std.json`; TOML, CSV, regex, HTTP, and
-  SQLite come from first-party packages; the CLI will use `@derive(cli.Command)`; the evaluator
+  SQLite come from first-party packages; the CLI uses `@derive(cli.Command)`; the evaluator
   and optimizers use `std.tasks` (workers clamped to 1-64); storage uses `pkg/bsqlite`.
 - **Pure core:** `assay.core` declares `caps: []`. Execution effects are explicit `needs` clauses
   and tests provide deterministic layers.

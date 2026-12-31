@@ -50,17 +50,17 @@ DSPy facts (dspy 3.5.1, released 2026-12-18):
 
 ```text
 assay/
-├── workspace.blood              # members: ["packages/*"], toolchain: "0.0.28", grants for http deps
+├── workspace.blood              # members: ["packages/*"], toolchain: "0.0.28", grants for http's transitive deps
 ├── package.lock                 # locked bsqlite, csv, html, http, regex, schedule, tls, tls.io, toml
 ├── packages/
 │   ├── assay-core/              # IMPLEMENTED
 │   ├── assay-metrics/           # IMPLEMENTED
 │   ├── assay-lm/                # IMPLEMENTED
 │   ├── assay-opt/               # IMPLEMENTED
-│   ├── assay-cli/               # planned
+│   ├── assay-cli/               # IMPLEMENTED (offline-tested commands)
 │   └── assay-ffi/               # planned
 ├── python/assay_opt/            # planned ctypes wrapper
-├── benchmarks/                  # planned local mock-server benchmark
+├── benchmarks/                  # local mock-server benchmark (present)
 ├── examples/                    # planned ticket-router, json-extractor, math-cot
 ├── README.md
 ├── SKILL.md                     # planned agent skill
@@ -137,8 +137,9 @@ Gate: `blood check`, `blood test`, and `blood lint` pass.
   backoff/retry-after/pricing, rate limiter, SQLite cache and run-store round-trips, live layer
   through `http.Client.Stub` (cache reuse, auth failure, 429 retry exhaustion, config sampling
   defaults), and environment key lookup.
-- Workspace dependencies locked: `http`, `bsqlite`, `html`, `schedule`, `tls`, `tls.io`; grants
-  for `http` transitive deps live in `workspace.blood`.
+- Workspace dependencies locked: `http`, `bsqlite`, `html`, `schedule`, `tls`, `tls.io`;
+  `tls` is a direct `.Fs`-capped dependency of `assay.lm` and `assay.cli`, and workspace grants
+  cover `http`'s `schedule` and `tls.io` transitive dependencies.
 
 Known limits in Phase 2:
 
@@ -240,10 +241,77 @@ Known limits in Phase 3:
 Gate: `blood check`, `blood test` (43 tests total), and `blood lint` pass (exit 0; only
 advice-level findings remain).
 
-### Phase 4: `assay-cli`, TUI, `assay-ffi`, Python wrapper - planned
+### Phase 4: `assay-cli` commands implemented; TUI, `assay-ffi`, Python wrapper planned
 
-- `assay init`, `run`, `eval`, `optimize`, `diff`, `export-dspy`, and `cache stats|clear`, built
-  with `@derive(cli.Command)`.
+Implemented in `packages/assay-cli` (namespace `assay.cli`, entry `assay.cli.main`, deps
+`assay.core`, `assay.metrics`, `assay.opt`, `assay.lm`, `http`, `tls`):
+
+- `assay init [DIR] [--force]` writes a starter `assay.toml` (ticket-router, OpenAI
+  gpt-4o-mini, XML adapter), `data/train.jsonl`, `data/val.jsonl`, and `.assay/`; it refuses to
+  overwrite existing files without `--force`.
+- `assay run [--config PATH] [--compiled PATH] [--input JSON | --input-file PATH]` runs one
+  input from a flag, file, or stdin and prints `RunResult` JSON. Without `--compiled`, it uses
+  `compiled.json` when present, otherwise the baseline program.
+- `assay eval [--config PATH] [--data PATH] [--compiled PATH] [--metric SPEC]
+  [--max-concurrency N] [--verbose]` evaluates a JSONL dataset through `assay.opt.evaluate`
+  with `Scorer.MetricExec` and prints JSON (`program`, `metric`, `source`, `summary`, and
+  optional per-example `results`). The default metric is `exact_match` on the first module
+  output field; `--max-concurrency` overrides `lm.max_concurrency` (0 maps to 1, evaluator
+  clamps to 1-64).
+- `assay optimize` dispatches all five optimizers (`bootstrap_few_shot`, `bootstrap_rs` stored
+  as `bootstrap_random_search`, `mipro_v2`, `gepa`, `simba`) with common flags `--config`,
+  `--train`, `--val`, `--metric`, `--optimizer`, `--out`, `--checkpoint-db`, `--run-id`,
+  `--resume`, `--seed`, `--threshold`, `--max-concurrency`, and optimizer knobs
+  `--max-candidates`, `--num-trials`, `--max-trials`, `--num-candidates`, `--max-generations`,
+  `--max-metric-calls`, and `--max-usd`. It prints a JSON summary (`program`, canonical
+  `optimizer`, `out`, scores, validation summary, trial/metric-call/generation counts, cost,
+  and `resumed`) and writes compiled state to `--out` (default `compiled.json`). Checkpoints go
+  to `--checkpoint-db` (default `.assay/runs.sqlite`).
+- `assay diff LEFT RIGHT` compares two compiled JSON files (program, adapter, optimizer,
+  scores, history, module order, module instructions, demos, and signatures) or prints
+  `identical`.
+- `assay export-dspy PROGRAM [-o PATH] [--dspy-version VER]` writes DSPy 3.5 state-only JSON
+  to stdout or a file (default version `3.5.1`).
+- `assay cache stats|clear [--config PATH] [--db PATH]` reports or clears the SQLite
+  `cache_entries` table; a missing database reports zero without creating a file.
+- Exit codes: `0` success (including help/version and `eval` with no per-example errors), `1`
+  command/config/IO/LM/optimizer failures or `eval` runs with errors in `summary.errors`, and
+  `2` usage errors through `cli.report`. Errors go to stderr prefixed `assay: `; a failing
+  `eval` still writes its JSON report and adds `assay: N of M example(s) failed` to stderr.
+- `main` provides `http.Client.Host` and `tls.Unaudited`; live commands resolve keys with
+  `assay.lm.resolve_api_key`, provide `assay.lm.LmClient.Live`, `assay.opt.Scorer.MetricExec`,
+  and `assay.core.ToolRunner.Disabled`, and create parent directories for cache and checkpoint
+  paths. Blood's default HTTP client rejects plain `http://` URLs, so the CLI is HTTPS-only by
+  default; loopback HTTP is enabled only in the separate benchmark build noted in README.
+- Relative paths in config values and flags resolve from the current working directory. If
+  `[reflection_lm]` is present, `optimize` requires its `provider`, `base_url`, and
+  `api_key_env` to match `[lm]` (the reflection model and temperature may differ; they are
+  forwarded through the single `LmClient.Live` layer). Mismatches exit `1` with an `assay:`
+  error. Live commands resolve the API key before evaluating, even for cache hits.
+- **Ten offline CLI tests** (`cli_tests.blood`) call `exec_words` under `MemFs`,
+  `Clock.Fixed`, `Env.Fixed`, `Stdio.Capture`, `Process.Test`, `Tasks.Deterministic`, and
+  `http.Client.Stub`. They cover parsing/help/version/usage errors, `init` and `--force`,
+  `run` flag/file/stdin and error cases, `eval` summary/verbose/failure-exit/cache and
+  `cache stats|clear`, BootstrapFewShot checkpoint/resume, dispatch of all five optimizers,
+  `reflection_lm` match/mismatch handling, explicit `--compiled` and default `compiled.json`,
+  unknown-optimizer handling, missing/invalid config/dataset/metric/API-key/compiled-state/
+  cache errors, `diff` (adapter, history, signatures, module order), and `export-dspy`
+  stdout/file output. Existing 43 tests still pass, for 53 total.
+
+Known limits of the implemented CLI:
+
+- Live-provider execution and the real host binary are not part of CI; tests substitute the
+  HTTP stub and deterministic layers, and no live provider call was made by this change.
+- `summary.cache_hit_rate` comes from provider-reported `cached_tokens`; a local response-cache
+  hit does not change it. `cache stats` reports local entry counts.
+- `eval` records per-example failures as zero scores with `errors` in the summary, still
+  prints its JSON report, writes `assay: N of M example(s) failed` to stderr, and exits `1`
+  when any example fails.
+- `--threshold` sets the optimizer pass threshold, not the metric config threshold.
+- Optimizers target only the first module, as in `assay-opt`.
+
+Still planned for this phase:
+
 - Live `pkg/tui` dashboard when attached to a TTY: program, optimizer, score delta, progress,
   Pareto size, requests/sec, tokens/sec, cache hit rate, latency, and USD cost. Automatic clean
   line output for `--no-tui`, `--json`, and non-TTY runs.
@@ -252,18 +320,20 @@ advice-level findings remain).
 - `python/assay_opt`: stdlib `ctypes` and `json` only; `evaluate`, `optimize`, and
   `load_dspy_state`.
 
-Gate: `blood check`, `blood test`, `blood lint`, `blood build`, CLI smoke tests, and Python
-smoke test.
+Gate for the CLI subset: `blood check`, `blood test` (53 tests), `blood lint` exit 0 with no
+warnings, and `blood build assay.cli.main` succeed. Full Phase 4 gate including TUI, FFI, and
+Python smoke tests remains pending.
 
-### Phase 5: Benchmarks, examples, docs - planned
+### Phase 5: Benchmarks, examples, docs - benchmark present; examples and SKILL planned
 
-- Local HTTP mock LLM server with fixed latency and deterministic responses.
-- Benchmark workloads comparing Assay and Python DSPy 3.5.1 (or an asyncio baseline plus
-  instructions for DSPy) across 500-2,000 examples at concurrency 16, 64, and 128. Record wall
-  time, throughput, cold start, peak RSS, and binary size. Publish only measured numbers with
-  hardware and version metadata.
-- Examples: `ticket-router`, `json-extractor`, `math-cot`, each with 30-50 train/validation rows.
-- `README.md` with measured results and Python interop; `SKILL.md` for coding agents.
+- A local HTTP mock LLM server and Assay vs DSPy 3.5.1 benchmark scripts and results are
+  present in `benchmarks/`, with measured overhead numbers in README's Speed section. They
+  compare 500 examples at concurrency 16 and 64 using a 20 ms mock latency, no response cache,
+  XMLAdapter, and 100% exact match, using a separate Assay benchmark build that enables
+  loopback HTTP; the default CLI remains HTTPS-only.
+- Still planned: broader workloads (2,000 examples, concurrency 128, peak RSS, binary size),
+  examples (`ticket-router`, `json-extractor`, `math-cot` with 30-50 train/validation rows),
+  Python interop documentation, and `SKILL.md` for coding agents.
 
 Final gate: full check, test, lint, build; run the benchmark; verify every example; no stubs
 or warnings.

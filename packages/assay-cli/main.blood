@@ -1,0 +1,10 @@
+/// `assay` command-line entry point. Commands live in `commands.blood` and
+/// `project.blood`, so tests can call `exec_words` under offline layers.
+namespace assay.cli
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.Unaudited } {
+        let words = std.os.args()
+        exec_words(words)
+    }
+}
