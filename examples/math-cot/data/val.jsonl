@@ -1,0 +1,32 @@
+{"id": "val-33", "inputs": {"problem": "Compute 16 * 9."}, "expected": {"answer": "144"}}
+{"id": "val-34", "inputs": {"problem": "Compute 15 + 2 * 6."}, "expected": {"answer": "27"}}
+{"id": "val-35", "inputs": {"problem": "Compute (6 + 2) * 5."}, "expected": {"answer": "40"}}
+{"id": "val-36", "inputs": {"problem": "Compute 15 + 9 - 2."}, "expected": {"answer": "22"}}
+{"id": "val-37", "inputs": {"problem": "Compute 8 + 10."}, "expected": {"answer": "18"}}
+{"id": "val-38", "inputs": {"problem": "Compute 12 - 2."}, "expected": {"answer": "10"}}
+{"id": "val-39", "inputs": {"problem": "Compute 7 * 6."}, "expected": {"answer": "42"}}
+{"id": "val-40", "inputs": {"problem": "Compute 9 + 2 * 6."}, "expected": {"answer": "21"}}
+{"id": "val-41", "inputs": {"problem": "Compute (14 + 7) * 4."}, "expected": {"answer": "84"}}
+{"id": "val-42", "inputs": {"problem": "Compute 5 + 14 - 11."}, "expected": {"answer": "8"}}
+{"id": "val-43", "inputs": {"problem": "Compute 10 + 9."}, "expected": {"answer": "19"}}
+{"id": "val-44", "inputs": {"problem": "Compute 11 - 3."}, "expected": {"answer": "8"}}
+{"id": "val-45", "inputs": {"problem": "Compute 9 * 3."}, "expected": {"answer": "27"}}
+{"id": "val-46", "inputs": {"problem": "Compute 11 + 11 * 4."}, "expected": {"answer": "55"}}
+{"id": "val-47", "inputs": {"problem": "Compute (14 + 9) * 12."}, "expected": {"answer": "276"}}
+{"id": "val-48", "inputs": {"problem": "Compute 2 + 9 - 10."}, "expected": {"answer": "1"}}
+{"id": "val-49", "inputs": {"problem": "Compute 6 + 8."}, "expected": {"answer": "14"}}
+{"id": "val-50", "inputs": {"problem": "Compute 10 - 2."}, "expected": {"answer": "8"}}
+{"id": "val-51", "inputs": {"problem": "Compute 15 * 14."}, "expected": {"answer": "210"}}
+{"id": "val-52", "inputs": {"problem": "Compute 3 + 4 * 7."}, "expected": {"answer": "31"}}
+{"id": "val-53", "inputs": {"problem": "Compute (10 + 13) * 3."}, "expected": {"answer": "69"}}
+{"id": "val-54", "inputs": {"problem": "Compute 7 + 4 - 2."}, "expected": {"answer": "9"}}
+{"id": "val-55", "inputs": {"problem": "Compute 10 + 3."}, "expected": {"answer": "13"}}
+{"id": "val-56", "inputs": {"problem": "Compute 15 - 13."}, "expected": {"answer": "2"}}
+{"id": "val-57", "inputs": {"problem": "Compute 16 * 13."}, "expected": {"answer": "208"}}
+{"id": "val-58", "inputs": {"problem": "Compute 6 + 5 * 5."}, "expected": {"answer": "31"}}
+{"id": "val-59", "inputs": {"problem": "Compute (6 + 12) * 5."}, "expected": {"answer": "90"}}
+{"id": "val-60", "inputs": {"problem": "Compute 5 + 13 - 7."}, "expected": {"answer": "11"}}
+{"id": "val-61", "inputs": {"problem": "Compute 14 + 10."}, "expected": {"answer": "24"}}
+{"id": "val-62", "inputs": {"problem": "Compute 8 - 4."}, "expected": {"answer": "4"}}
+{"id": "val-63", "inputs": {"problem": "Compute 9 * 9."}, "expected": {"answer": "81"}}
+{"id": "val-64", "inputs": {"problem": "Compute 4 + 10 * 10."}, "expected": {"answer": "104"}}

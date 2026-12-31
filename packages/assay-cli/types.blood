@@ -39,7 +39,7 @@ pub enum Cli {
         compiled: Option<str>,
         @cli.Command(value_name: "SPEC", help: "Metric spec (default: exact_match on the first output field)")
         metric: Option<str>,
-        @cli.Command(value_name: "N", help: "Maximum parallel workers 1-64 (default: lm.max_concurrency)")
+        @cli.Command(value_name: "N", help: "Maximum parallel workers 1-128 (default: lm.max_concurrency)")
         max_concurrency: Option<u64>,
         @cli.Command(help: "Include per-example results in the JSON report")
         verbose: bool,
@@ -68,7 +68,7 @@ pub enum Cli {
         seed: Option<u64>,
         @cli.Command(value_name: "SCORE", help: "Optimizer pass threshold 0-1 (default: 0.5)")
         threshold: Option<f64>,
-        @cli.Command(value_name: "N", help: "Maximum parallel workers 1-64 (default: lm.max_concurrency)")
+        @cli.Command(value_name: "N", help: "Maximum parallel workers 1-128 (default: lm.max_concurrency)")
         max_concurrency: Option<u64>,
         @cli.Command(value_name: "N", help: "BootstrapFewShot candidate count (default: 3)")
         max_candidates: Option<u64>,

@@ -1,0 +1,32 @@
+{"id": "val-billing-01", "inputs": {"ticket": "Refund my invoice for last month."}, "expected": {"department": "billing"}}
+{"id": "val-billing-02", "inputs": {"ticket": "You charged my card twice for one payment."}, "expected": {"department": "billing"}}
+{"id": "val-billing-03", "inputs": {"ticket": "The invoice total is wrong after a refund."}, "expected": {"department": "billing"}}
+{"id": "val-billing-04", "inputs": {"ticket": "My monthly subscription payment failed twice."}, "expected": {"department": "billing"}}
+{"id": "val-billing-05", "inputs": {"ticket": "I need a receipt for the card charge."}, "expected": {"department": "billing"}}
+{"id": "val-billing-06", "inputs": {"ticket": "Why is there an extra billing charge on my invoice?"}, "expected": {"department": "billing"}}
+{"id": "val-billing-07", "inputs": {"ticket": "Please reverse this duplicate card charge."}, "expected": {"department": "billing"}}
+{"id": "val-billing-08", "inputs": {"ticket": "The tax on my invoice looks too high."}, "expected": {"department": "billing"}}
+{"id": "val-technical-01", "inputs": {"ticket": "Dashboard loading fails with a network error."}, "expected": {"department": "technical"}}
+{"id": "val-technical-02", "inputs": {"ticket": "The app has a bug on the settings page."}, "expected": {"department": "technical"}}
+{"id": "val-technical-03", "inputs": {"ticket": "API requests hit a timeout after the update."}, "expected": {"department": "technical"}}
+{"id": "val-technical-04", "inputs": {"ticket": "Sync stopped working and the app crashes."}, "expected": {"department": "technical"}}
+{"id": "val-technical-05", "inputs": {"ticket": "The website shows a 500 error on every page."}, "expected": {"department": "technical"}}
+{"id": "val-technical-06", "inputs": {"ticket": "The login button is broken in the latest app."}, "expected": {"department": "technical"}}
+{"id": "val-technical-07", "inputs": {"ticket": "An exception appears when I export the report."}, "expected": {"department": "technical"}}
+{"id": "val-technical-08", "inputs": {"ticket": "There is a technical outage in the dashboard."}, "expected": {"department": "technical"}}
+{"id": "val-account-01", "inputs": {"ticket": "How do I change my password?"}, "expected": {"department": "account"}}
+{"id": "val-account-02", "inputs": {"ticket": "The email address in my profile is old."}, "expected": {"department": "account"}}
+{"id": "val-account-03", "inputs": {"ticket": "Can I rename my username?"}, "expected": {"department": "account"}}
+{"id": "val-account-04", "inputs": {"ticket": "Two-factor setup fails on my account."}, "expected": {"department": "account"}}
+{"id": "val-account-05", "inputs": {"ticket": "My account was locked this morning."}, "expected": {"department": "account"}}
+{"id": "val-account-06", "inputs": {"ticket": "Please update my profile details."}, "expected": {"department": "account"}}
+{"id": "val-account-07", "inputs": {"ticket": "The verification code never arrives."}, "expected": {"department": "account"}}
+{"id": "val-account-08", "inputs": {"ticket": "I cannot open my security settings."}, "expected": {"department": "account"}}
+{"id": "val-other-01", "inputs": {"ticket": "Here is my feedback on the new homepage."}, "expected": {"department": "other"}}
+{"id": "val-other-02", "inputs": {"ticket": "Could you add this feature request to the roadmap?"}, "expected": {"department": "other"}}
+{"id": "val-other-03", "inputs": {"ticket": "We are exploring a partnership with your team."}, "expected": {"department": "other"}}
+{"id": "val-other-04", "inputs": {"ticket": "Press inquiry for your founders."}, "expected": {"department": "other"}}
+{"id": "val-other-05", "inputs": {"ticket": "An accessibility suggestion for keyboard users."}, "expected": {"department": "other"}}
+{"id": "val-other-06", "inputs": {"ticket": "Our organization wants to sponsor a community event."}, "expected": {"department": "other"}}
+{"id": "val-other-07", "inputs": {"ticket": "Are there any open careers on the design team?"}, "expected": {"department": "other"}}
+{"id": "val-other-08", "inputs": {"ticket": "This is a legal question about your terms."}, "expected": {"department": "other"}}

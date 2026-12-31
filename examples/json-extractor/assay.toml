@@ -1,0 +1,24 @@
+[program]
+name = "json-extractor"
+adapter = "json"
+
+[lm]
+provider = "openai"
+model = "gpt-4o-mini"
+base_url = "https://api.openai.com/v1"
+temperature = 0.0
+max_concurrency = 8
+rpm_limit = 0
+tpm_limit = 0
+cache_db = ".assay/cache.sqlite"
+
+[[modules]]
+id = "extract"
+kind = "predict"
+instruction = "Extract the contact name, email, and country from the customer text."
+inputs = [
+  { name = "text", type = "string", desc = "Customer contact text" }
+]
+outputs = [
+  { name = "result", type = "json", desc = "JSON object with name, email, and country" }
+]

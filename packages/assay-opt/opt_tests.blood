@@ -84,6 +84,14 @@ fn val_examples() -> Vec<assay.core.Example> {
     out
 }
 
+fn many_examples(n: u64) -> Vec<assay.core.Example> {
+    let out = Vec.new<assay.core.Example>()
+    for i in 0..n {
+        out.push(make_example("ex${i}", "The app has a login bug", "technical"))
+    }
+    out
+}
+
 fn contains_any(text: str, words: Vec<str>) -> bool {
     for word in words {
         if text.contains(word) {
@@ -339,7 +347,7 @@ struct ConcurrencyState {
     calls: u64
 }
 
-layer CountingLm(move stats: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>): assay.core.LmClient needs { std.tasks.Tasks } {
+layer CountingLm(move stats: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>, target: u64): assay.core.LmClient needs { std.tasks.Tasks } {
     fn complete(req: assay.core.LmRequest) -> assay.core.LmResponse fails { assay.core.LmError } {
         let _ = req
         let _ = std.sync.Shared.with_mutex(stats, |mut st: ConcurrencyState| -> u64 {
@@ -350,13 +358,26 @@ layer CountingLm(move stats: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>):
             }
             st.active
         })
-        let slept: bool = try {
-            std.tasks.sleep(std.time.millis(25))?
-            true
-        } catch {
-            std.tasks.Cancelled {} => false,
+        if target > 0 {
+            let deadline = std.perf.now_ns() + 2_000_000_000u64
+            let reached = false
+            while !reached && std.perf.now_ns() < deadline {
+                let seen = std.sync.Shared.with_mutex(stats, |mut st: ConcurrencyState| -> u64 {
+                    st.max_active
+                })
+                if seen >= target {
+                    reached = true
+                } else {
+                    let slept: bool = try {
+                        std.tasks.sleep(std.time.millis(1))?
+                        true
+                    } catch {
+                        std.tasks.Cancelled {} => false,
+                    }
+                    let _ = slept
+                }
+            }
         }
-        let _ = slept
         let _ = std.sync.Shared.with_mutex(stats, |mut st: ConcurrencyState| -> u64 {
             st.active -= 1
             st.active
@@ -368,14 +389,72 @@ layer CountingLm(move stats: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>):
     }
 }
 
+@derive(Copy)
+struct GateState {
+    started2: bool
+    timed_out: bool
+}
+
+/// LM layer for the load-balancing test: the example with ticket "block1" waits until the
+/// example with ticket "start2" starts. Fixed contiguous slices put both in the same worker
+/// (deadlock until timeout), while a dynamic queue lets the other worker reach "start2".
+layer GateLm(move state: std.sync.Shared<std.sync.Mutex<GateState>>): assay.core.LmClient needs { std.tasks.Tasks } {
+    fn complete(req: assay.core.LmRequest) -> assay.core.LmResponse fails { assay.core.LmError } {
+        let last_user = ""
+        for m in req.messages.clone() {
+            if m.role == "user" {
+                last_user = m.content.clone()
+            }
+        }
+        let ticket = xml_field(last_user, "ticket")
+        if ticket == "start2" {
+            let _ = std.sync.Shared.with_mutex(state, |mut st: GateState| -> u64 {
+                st.started2 = true
+                0u64
+            })
+        } else if ticket == "block1" {
+            let deadline = std.perf.now_ns() + 2_000_000_000u64
+            let released = false
+            while !released && std.perf.now_ns() < deadline {
+                let seen = std.sync.Shared.with_mutex(state, |mut st: GateState| -> bool { st.started2 })
+                if seen {
+                    released = true
+                } else {
+                    let slept: bool = try {
+                        std.tasks.sleep(std.time.millis(1))?
+                        true
+                    } catch {
+                        std.tasks.Cancelled {} => false,
+                    }
+                    let _ = slept
+                }
+            }
+            if !released {
+                let _ = std.sync.Shared.with_mutex(state, |mut st: GateState| -> u64 {
+                    st.timed_out = true
+                    0u64
+                })
+            }
+        }
+        assay.core.LmResponse {
+            text: "<department>technical</department>",
+            usage: assay.core.Usage { prompt_tokens: 5, completion_tokens: 2, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+}
+
 test "evaluator bounds concurrency" {
+    assert worker_count(128, 1000) == 128
+    assert worker_count(999, 1000) == 128
+    assert worker_count(128, 50) == 50
+    assert worker_count(0, 50) == 1
     let spec = make_spec()
     let baseline = assay.core.baseline_program(spec.clone())
     let val = val_examples()
 
     let state2 = std.sync.Shared.new_mutex(ConcurrencyState { active: 0, max_active: 0, calls: 0 })
     let observer2 = std.sync.Shared.share(state2)
-    provide { std.tasks.PoolTasks, CountingLm(move observer2), TicketScorer, assay.core.ToolRunner.Disabled } {
+    provide { std.tasks.PoolTasks, CountingLm(move observer2, 2u64), TicketScorer, assay.core.ToolRunner.Disabled } {
         let report = evaluate(spec.clone(), baseline.clone(), val.clone(), 2)
         assert report.summary.count == 4
     }
@@ -388,7 +467,7 @@ test "evaluator bounds concurrency" {
 
     let state1 = std.sync.Shared.new_mutex(ConcurrencyState { active: 0, max_active: 0, calls: 0 })
     let observer1 = std.sync.Shared.share(state1)
-    provide { std.tasks.PoolTasks, CountingLm(move observer1), TicketScorer, assay.core.ToolRunner.Disabled } {
+    provide { std.tasks.PoolTasks, CountingLm(move observer1, 1u64), TicketScorer, assay.core.ToolRunner.Disabled } {
         let report = evaluate(spec.clone(), baseline.clone(), val.clone(), 1)
         assert report.summary.count == 4
     }
@@ -397,6 +476,48 @@ test "evaluator bounds concurrency" {
     })
     std.sync.Shared.release_mutex(move state1)
     assert observed1 == 1
+}
+
+test "evaluator runs more than 64 workers concurrently and balances work" {
+    let spec = make_spec()
+    let baseline = assay.core.baseline_program(spec.clone())
+    let examples = many_examples(100)
+    let state = std.sync.Shared.new_mutex(ConcurrencyState { active: 0, max_active: 0, calls: 0 })
+    let observer = std.sync.Shared.share(state)
+    provide { std.tasks.PoolTasks, CountingLm(move observer, 65u64), TicketScorer, assay.core.ToolRunner.Disabled } {
+        let report = evaluate(spec.clone(), baseline.clone(), examples, 128)
+        assert report.summary.count == 100
+        assert report.results.len() == 100
+        for i in 0..100u64 {
+            assert report.results[i].example_id == "ex${i}"
+        }
+    }
+    let observed = std.sync.Shared.with_mutex(state, |mut st: ConcurrencyState| -> (u64, u64) {
+        (st.max_active, st.calls)
+    })
+    std.sync.Shared.release_mutex(move state)
+    assert observed.1 == 100
+    assert observed.0 > 64
+
+    let gate_state = std.sync.Shared.new_mutex(GateState { started2: false, timed_out: false })
+    let gate_observer = std.sync.Shared.share(gate_state)
+    let gate_examples = Vec.new<assay.core.Example>()
+    gate_examples.push(make_example("g0", "fast0", "technical"))
+    gate_examples.push(make_example("g1", "block1", "technical"))
+    gate_examples.push(make_example("g2", "start2", "technical"))
+    gate_examples.push(make_example("g3", "fast3", "technical"))
+    gate_examples.push(make_example("g4", "fast4", "technical"))
+    gate_examples.push(make_example("g5", "fast5", "technical"))
+    provide { std.tasks.PoolTasks, GateLm(move gate_observer), TicketScorer, assay.core.ToolRunner.Disabled } {
+        let report = evaluate(spec.clone(), baseline.clone(), gate_examples, 2)
+        assert report.summary.count == 6
+        for i in 0..6u64 {
+            assert report.results[i].example_id == "g${i}"
+        }
+    }
+    let gate_observed = std.sync.Shared.with_mutex(gate_state, |mut st: GateState| -> bool { st.timed_out })
+    std.sync.Shared.release_mutex(move gate_state)
+    assert !gate_observed
 }
 
 test "bootstrap few shot improves validation and persists run" {

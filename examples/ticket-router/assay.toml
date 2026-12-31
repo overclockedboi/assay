@@ -1,0 +1,24 @@
+[program]
+name = "ticket-router"
+adapter = "xml"
+
+[lm]
+provider = "openai"
+model = "gpt-4o-mini"
+base_url = "https://api.openai.com/v1"
+temperature = 0.0
+max_concurrency = 8
+rpm_limit = 0
+tpm_limit = 0
+cache_db = ".assay/cache.sqlite"
+
+[[modules]]
+id = "classify"
+kind = "predict"
+instruction = "Classify the customer ticket into billing, technical, account, or other."
+inputs = [
+  { name = "ticket", type = "string", desc = "Customer ticket text" }
+]
+outputs = [
+  { name = "department", type = "enum(billing,technical,account,other)", desc = "Target team" }
+]

@@ -40,9 +40,10 @@ revoke it first.
   relevant attack surface. CI tests these offline; reports about live provider, SQLite, CLI,
   cache, or checkpoint handling are in scope.
 - `assay.cli` defaults to Blood's `http.Client.Host` plus `tls.Unaudited`, which rejects plain
-  `http://` URLs and uses TLS for HTTPS. The local benchmark in `benchmarks/` runs a separate
-  build that enables loopback HTTP to a 127.0.0.1 mock server; it is not part of the default
-  CLI or production surface.
+  `http://` URLs and uses TLS for HTTPS. The separate benchmark entry `assay.cli.bench.main`
+  (`packages/assay-cli/bench_main.blood`) enables cleartext HTTP and private/loopback addresses
+  for local mock servers used by `benchmarks/` and `examples/verify.py`; it is not part of the
+  default CLI or production surface.
 - TLS support uses Blood's `pkg/tls` stack through `pkg/http`. Blood marks it as pre-alpha and
   unaudited, not for production use. That limitation belongs in the report context.
 - Model prompts, tool calls, and `exec_metric` commands can run arbitrary user-supplied

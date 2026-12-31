@@ -8,14 +8,27 @@
 
 **A native DSPy 3.5-compatible prompt compiler and optimizer, written in [Blood](https://github.com/anomalyco/blood).**
 
+<p align="center">
+  <img src="docs/speed-hero.png" alt="Assay is 5.19x faster than DSPy 3.5.1 on the 2,000-example mock-LLM benchmark: 0.416 s vs 2.161 s at 128 workers" width="100%">
+</p>
+
+<p align="center">
+  <strong>5.19× faster than DSPy 3.5.1 on the 2,000-example mock-LLM benchmark</strong> · 4,803 examples/s at 128 workers · 58.7 MB peak RSS · 8.07 MB native binary
+</p>
+
+<p align="center">
+  <sub>Measured on a local mock LLM with 20 ms latency, 2,000 examples, XML adapter, no cache; median of 3 runs on Apple M3 Pro. <a href="#speed">See the Speed section ↓</a></sub>
+</p>
+
 Assay is an early-stage project. Its goal is a small native binary and Blood library that can
 define declarative LLM programs, run parallel evaluations with caching, optimize prompts with
 GEPA, MIPROv2, SIMBA, and BootstrapFewShot, and exchange compiled prompt state with Python DSPy.
 
 > **Status: early development.** `assay.core`, `assay.metrics`, `assay.lm`, `assay.opt`, and
-> `assay.cli` exist today. There is no FFI library or Python wrapper yet. LM providers and the
-> SQLite cache/run store are implemented and tested offline against an HTTP stub; evaluator and
-> optimizer tests use a deterministic scripted LM. CI makes no live provider calls.
+> `assay.cli` exist today. Three runnable examples are in `examples/`, and `SKILL.md` gives
+> coding agents working notes. There is no FFI library or Python wrapper yet. LM providers and
+> the SQLite cache/run store are implemented and tested offline against an HTTP stub; evaluator
+> and optimizer tests use a deterministic scripted LM. CI makes no live provider calls.
 
 ## What works now
 
@@ -43,9 +56,10 @@ GEPA, MIPROv2, SIMBA, and BootstrapFewShot, and exchange compiled prompt state w
 - **Datasets**: JSONL and CSV loaders, plus deterministic train/validation splitting.
 - **Compiled state**: pretty JSON save/parse for `CompiledProgram`.
 - **DSPy 3.5 interop**: `export_dspy_state` writes the state-only JSON shape used by DSPy 3.5
-  (`predictor -> traces/train/demos/signature/lm` plus `metadata.dependency_versions`).
-  `import_dspy_state` and `merge_dspy_states` read that shape back. It is not yet tested
-  against a live `dspy` installation in CI.
+  (`predictor -> traces/train/demos/signature/lm` plus `metadata.dependency_versions`), with
+  signature fields ordered inputs first, then outputs, to match DSPy 3.5.1 positional loading.
+  `import_dspy_state` and `merge_dspy_states` read that shape back. CI does not install
+  `dspy`, so live Python loads are not part of CI.
 
 ### `packages/assay-metrics` (namespace `assay.metrics`, `caps: [.Process]`)
 
@@ -101,15 +115,17 @@ a package to declare the capabilities of its dependencies; `assay.metrics` needs
 services, and a `Scorer`.
 
 - **Bounded-concurrency evaluator** (`evaluator.blood`): `evaluate(spec, program, examples,
-  max_concurrency)` and `evaluate_with_progress(..., on_progress)` run
-  `std.tasks.for_n_bounded` with `worker_count(max_concurrency, examples.len())` (1 to 64
-  workers, never more than the example count). LM and scorer failures become zero-score
-  `ExampleResult` entries with `error` text instead of aborting the run; results keep input
-  order. `summarize` / `EvalSummary` report mean score, pass rate, nearest-rank latency
-  p50/p95/p99, cache hit rate (cached prompt tokens / prompt tokens, clamped to 1.0),
+  max_concurrency)` starts `worker_count(max_concurrency, examples.len())` scoped `fork` tasks
+  (1 to 128 workers, never more than the example count). Workers claim the next example index
+  from a shared atomic counter and return `(index, result)` pairs, so slow requests do not
+  block idle workers and the main thread restores input order. This bypasses Blood 0.0.28's
+  `std.tasks.for_n_bounded` 64-worker cap, so 65-128 workers are really concurrent. LM and
+  scorer failures become zero-score `ExampleResult` entries with `error` text instead of
+  aborting the run. `summarize` / `EvalSummary` report mean score, pass rate, nearest-rank
+  latency p50/p95/p99, cache hit rate (cached prompt tokens / prompt tokens, clamped to 1.0),
   prompt/completion/cached tokens, USD cost, and errors. `evaluate_with_progress` runs examples
-  in worker-sized batches and calls the callback on the caller thread after each result with
-  `(completed, total, mean_score_so_far)`.
+  in worker-sized batches through `evaluate` and calls the callback on the caller thread after
+  each result with `(completed, total, mean_score_so_far)`.
 - **Scoring effect**: `Scorer` is a `shareable` service. `Scorer.Metric(cfg, judge)` covers pure
   metrics and `llm_judge` through `assay.metrics`; `Scorer.MetricExec(cfg, judge)` additionally
   needs `std.sys.Process` for `exec` metrics.
@@ -154,12 +170,13 @@ services, and a `Scorer`.
   traces), so large runs produce large rows. Run, trial, and Pareto writes are separate SQL
   statements rather than one transaction, so a crash between them can leave a trial row newer
   than its run checkpoint.
-- **Thirteen offline tests** (`opt_tests.blood`) cover summary percentiles/cache hit rate/errors,
+- **Fourteen offline tests** (`opt_tests.blood`) cover summary percentiles/cache hit rate/errors,
   progress callbacks, `Scorer.Metric` with `llm_judge`, `Scorer.MetricExec` with `exec`, LM and
-  scorer error capture, bounded concurrency (`max_active` never exceeds the worker cap), both
-  bootstrap optimizers with persistence and resume, corrupt-checkpoint rejection, MIPROv2 with
-  resume, GEPA frontier/lineage/resume and all three budgets (including post-reflection USD
-  stopping), and SIMBA winning demos/synthesis/resume. The synthetic ticket-classification
+  scorer error capture, bounded concurrency (`max_active` never exceeds the worker cap), more
+  than 64 concurrent workers with input order preserved, dynamic load balancing when one
+  example blocks, both bootstrap optimizers with persistence and resume, corrupt-checkpoint
+  rejection, MIPROv2 with resume, GEPA frontier/lineage/resume and all three budgets (including
+  post-reflection USD stopping), and SIMBA winning demos/synthesis/resume. The synthetic ticket-classification
   task uses a fixed-seed `ScriptedLm`, `TicketScorer`, `std.sys.MemFs`, and `PoolTasks`; every
   optimizer improves validation from 0.5 to 1.0. These tests prove the wiring and search loops
   offline, not live-model quality.
@@ -204,8 +221,8 @@ Defaults and behavior:
   in config values and flags resolve from the current working directory.
 - The default metric is `exact_match:field=<first module output>`; use `--metric` for any
   `assay.metrics.parse_metric_config` spec.
-- `--max-concurrency` overrides `lm.max_concurrency`; the evaluator clamps workers to 1-64 and
-  a CLI value of `0` maps to 1.
+- `--max-concurrency` overrides `lm.max_concurrency`; the evaluator clamps workers to 1-128
+  and a CLI value of `0` maps to 1.
 - `optimize` defaults: `--optimizer bootstrap_few_shot`, `--train data/train.jsonl`, `--val
   data/val.jsonl`, `--out compiled.json`, `--checkpoint-db .assay/runs.sqlite`. Accepted
   optimizer names are `bootstrap_few_shot`, `bootstrap_rs` (stored as
@@ -230,7 +247,9 @@ Defaults and behavior:
 - Live transport: the entry point provides `http.Client.Host` plus `tls.Unaudited`, resolves
   the provider key with `assay.lm.resolve_api_key`, and uses `assay.opt.Scorer.MetricExec`
   and `assay.core.ToolRunner.Disabled`. Blood's HTTP client defaults reject plain `http://`
-  URLs (HTTPS only); the local benchmark build noted under Speed enables loopback HTTP.
+  URLs (HTTPS only); the separate benchmark entry `assay.cli.bench.main`
+  (`packages/assay-cli/bench_main.blood`) enables loopback HTTP and private addresses for local
+  mock-server benchmarks and example verification. The default binary does not enable it.
 - Local response-cache hits are served before HTTP, but the stored response's
   `cached_tokens` is provider-reported, so `summary.cache_hit_rate` is not a local cache-hit
   ratio; use `cache stats` for entry counts.
@@ -260,7 +279,6 @@ Known limits of `assay-cli`:
 |---|---|
 | `packages/assay-cli` TUI dashboard | Planned |
 | `packages/assay-ffi` and `python/assay_opt` ctypes bridge | Planned |
-| `examples/` and `SKILL.md` | Planned |
 
 See [PLAN.md](PLAN.md) for the full roadmap and design notes. Known limits of the current code
 are listed there too: LM provider codecs and optimizers are tested offline, numeric
@@ -272,6 +290,8 @@ transaction, and the CLI defaults to HTTPS-only transport.
 
 - [Blood](https://github.com/anomalyco/blood) **0.0.28** (pinned in `workspace.blood`)
 - Clang 16 or newer (Blood compiles native code with it)
+- Optional for local benchmarks: Python 3 with DSPy 3.5.1 for the comparison, and Pillow for
+  `benchmarks/make_widgets.py` image generation (`python3 -m pip install pillow`)
 
 Verify the toolchain:
 
@@ -305,35 +325,90 @@ DBs) resolve from the current working directory, so run project commands from in
 project directory and use `../assay` for the binary outside it.
 
 Expected result: `blood check` is clean, `blood lint` exits 0 (only advice-level findings such
-as `needless_clone` remain), and all 53 tests pass: 10 in `assay.core`, 8 in `assay.metrics`,
-12 in `assay.lm`, 13 in `assay.opt`, and 10 in `assay.cli`. No network, API keys, or external
+as `needless_clone` remain), and all 54 tests pass: 10 in `assay.core`, 8 in `assay.metrics`,
+12 in `assay.lm`, 14 in `assay.opt`, and 10 in `assay.cli`. No network, API keys, or external
 processes beyond the offline shell commands in the exec metric test are needed for the
 checks; `run`, `eval`, and `optimize` need a provider API key and a reachable HTTPS endpoint
 unless you use test layers or a stub.
 
 ## Speed
 
-Measured on 2026-12-31 on an arm64 Mac (Darwin 27.4.0), Blood 0.0.28, Python 3.13.3,
-DSPy 3.5.1. Both programs classify the same 500 tickets with the XML adapter, no response
-cache, and the same local OpenAI-compatible mock LLM server (fixed 20 ms latency, zero token
-cost, no network). Both score 100% exact match. Wall time is the median of 3 end-to-end runs
-and includes process startup. The Assay benchmark build enables loopback HTTP in its HTTP
-client so it can reach the mock server; the default CLI keeps HTTPS-only transport.
+Measured on 2026-12-31 on an arm64 Mac (Apple M3 Pro, 11 CPUs, Darwin 27.4.0), Blood 0.0.28,
+Python 3.13.3, DSPy 3.5.1. Both programs classify the same 500 tickets with the XML adapter, no
+response cache, and the same local OpenAI-compatible mock LLM server (fixed 20 ms latency, zero
+token cost, no network). Both score 100% exact match. Wall time is the median of 3 end-to-end
+runs and includes process startup. The benchmark binary is built with
+`blood build assay.cli.bench.main --opt 3 --lto thin -o /tmp/assay-bench-bin` (8.07 MB;
+`--lto thin` follows Blood's HTTP benchmark guidance and was slightly faster than the default
+build in a side check). The separate benchmark entry enables loopback HTTP and private
+addresses so it can reach the mock server; the default CLI keeps HTTPS-only transport and
+refuses private addresses. `run_bench.py` parses every evaluation output, requires a
+`mean_score` of 1.0 on both sides and zero Assay errors, and records those checked scores under
+`scores` in each result JSON.
 
-![Throughput: Assay vs DSPy 3.5.1](docs/widgets/throughput.svg)
+Research note (2026-12-31): blood.so was checked (home, learn, packages, collections/http, and
+project pages including `anomalyco/blood-benchmarks`); it has no existing Assay listing. Its
+HTTP benchmark project is the source of the `--lto thin` guidance, and the local Blood 0.0.28
+guide documents the `for_n_bounded` 64-worker cap.
 
-![Cold start: Assay binary vs DSPy import](docs/widgets/cold-start.svg)
+The evaluator uses a scoped `fork` worker pool, not `std.tasks.for_n_bounded`: Blood 0.0.28's
+`for_n_bounded` runtime caps workers at 64 (`PAR_MAX_RUNS`), so the 128-worker setting used to
+run at only 64 workers. Workers now claim the next example index from a shared atomic counter
+and return `(index, result)` pairs, so concurrency 128 is real, one slow request does not block
+idle workers, and input order is preserved. On the 2,000-example scale run below, concurrency
+128 improved from about 0.80 s before this change to 0.416 s (4,803 examples/s).
+
+![Throughput on 500 examples: Assay reaches 3,655 examples/s at 128 workers, 5.26x faster than DSPy 3.5.1 at 695 examples/s](docs/widgets/throughput.png)
+
+![Cold start: Assay launches in 3.8 ms vs 30.8 ms to import DSPy 3.5.1, 8.1x faster](docs/widgets/cold-start.png)
 
 | Concurrency | Assay | DSPy 3.5.1 | Assay speedup |
 |---|---|---|---|
-| 16 | 0.855 s (585 examples/s) | 1.273 s (393 examples/s) | 1.49x |
-| 64 | 0.245 s (2,042 examples/s) | 0.674 s (741 examples/s) | 2.75x |
+| 16 | 0.854 s (586 examples/s) | 1.256 s (398 examples/s) | 1.47x |
+| 64 | 0.236 s (2,116 examples/s) | 0.668 s (748 examples/s) | 2.83x |
+| 128 | 0.137 s (3,655 examples/s) | 0.719 s (695 examples/s) | 5.26x |
 
-These numbers only measure overhead with a local mock server and no network latency. They do
-not measure real provider throughput or optimizer quality. Raw results and the benchmark
-scripts are in `benchmarks/` (`mock_llm.py`, `dspy_eval.py`, `run_bench.py`, `make_widgets.py`,
-`results/bench.json`). Rerun with `python3 benchmarks/run_bench.py --assay-bin <assay binary>
---python <python with dspy 3.5.1>`.
+### Scale run
+
+A second run on the same machine and stack used the same task and mock server with 2,000
+examples and concurrency 16, 64, and 128 (median of 3 runs). Concurrency 128 now runs 128
+concurrent workers through the scoped `fork` pool (see above). The loopback-enabled benchmark
+binary (`assay.cli.bench.main`, built with `--opt 3 --lto thin`) was 8.07 MB (8,458,252
+bytes). Peak RSS is the maximum resident set size of one evaluation process, measured with
+`getrusage(RUSAGE_CHILDREN)` around a fresh child.
+
+| Concurrency | Assay | DSPy 3.5.1 | Assay speedup | Assay peak RSS | DSPy peak RSS |
+|---|---|---|---|---|---|
+| 16 | 3.201 s (625 examples/s) | 3.918 s (510 examples/s) | 1.22x | 44.0 MB | 101.9 MB |
+| 64 | 0.789 s (2,534 examples/s) | 2.205 s (907 examples/s) | 2.79x | 51.2 MB | 108.5 MB |
+| 128 | 0.416 s (4,803 examples/s) | 2.161 s (925 examples/s) | 5.19x | 58.7 MB | 114.2 MB |
+
+![Throughput on 2,000 examples: Assay reaches 4,803 examples/s at 128 workers, 5.19x faster than DSPy 3.5.1 at 925 examples/s](docs/widgets/scale.png)
+
+DSPy end-to-end times varied across the 3 runs (for example, 4.143/3.918/3.814 s at 2,000
+examples, concurrency 16; see `benchmarks/results/bench_scale.json`); the tables report
+medians of 3 runs, so speedup ratios are point estimates for this run set.
+
+Raw results are in `benchmarks/results/bench.json` and `benchmarks/results/bench_scale.json`;
+the throughput and cold-start charts use the 500-example run and the scale chart uses the
+2,000-example run. These numbers only measure overhead with a local mock
+server and no network latency. They do not measure real provider throughput or optimizer
+quality. Raw results and the benchmark scripts are in `benchmarks/` (`mock_llm.py`,
+`dspy_eval.py`, `run_bench.py`, `make_widgets.py`, `results/bench.json`,
+`results/bench_scale.json`). Build the loopback-enabled benchmark binary with
+`blood build assay.cli.bench.main --opt 3 --lto thin -o /tmp/assay-bench-bin`. Rerun the
+500-example baseline with `python3 benchmarks/run_bench.py --assay-bin /tmp/assay-bench-bin
+--python <python with dspy 3.5.1> --concurrency 16,64,128` and the scale run with
+`--examples 2000 --concurrency 16,64,128 --out benchmarks/results --file-name bench_scale.json`.
+Regenerate the hero image and PNG charts from the result JSON files with
+`python3 benchmarks/make_widgets.py` (needs Pillow and a TrueType font).
+
+All Assay product code (core, metrics, LM client, optimizer, and CLI) is Blood. Python is
+needed for the DSPy 3.5.1 comparison (`benchmarks/dspy_eval.py` plus the DSPy package) and is
+still used by local developer tooling (`benchmarks/run_bench.py`, `mock_llm.py`,
+`make_widgets.py`, `examples/verify.py`) that drives both programs against a mock server; none
+of that Python ships in Assay. Blood can serve HTTP too (`pkg/http`); the mock server is test
+tooling, not part of Assay.
 
 ## Repository layout
 
@@ -372,16 +447,22 @@ assay/
 │   │   ├── mipro.blood      # MIPROv2 with categorical TPE
 │   │   ├── gepa.blood       # GEPA frontier, reflection, budgets
 │   │   ├── simba.blood      # SIMBA variance mining and rule synthesis
-│   │   └── opt_tests.blood  # 13 offline tests
+│   │   └── opt_tests.blood  # 14 offline tests
 │   └── assay-cli/
 │       ├── package.blood    # name: assay.cli, entry: assay.cli.main, deps: core, metrics, opt, lm, http, tls
 │       ├── types.blood      # @derive(cli.Command) enum, output and error types
 │       ├── project.blood    # file/dataset helpers and init, diff, export-dspy, cache
 │       ├── commands.blood   # dispatch, exec_words, live run/eval/optimize
 │       ├── main.blood       # entry providing http.Client.Host + tls.Unaudited
+│       ├── bench_main.blood # benchmark-only loopback entry assay.cli.bench.main
 │       └── cli_tests.blood  # 10 offline CLI tests
-├── benchmarks/              # Local mock-server benchmark scripts and results
-├── docs/widgets/            # Speed charts
+├── examples/                # ticket-router, json-extractor, math-cot (32 train/val rows each)
+│   ├── verify.py            # Offline CLI verification against a local mock LLM
+│   └── README.md
+├── benchmarks/              # Local mock-server benchmark scripts and 500/2,000-example results
+├── docs/                    # Banner, icon, speed hero image, and banner generator
+│   └── widgets/             # Generated PNG speed charts (make_widgets.py)
+├── SKILL.md                 # Guide for coding agents using or contributing to Assay
 ├── PLAN.md                  # Roadmap and design notes
 ├── CONTRIBUTING.md
 ├── CODE_OF_CONDUCT.md
@@ -419,8 +500,9 @@ For `llm_judge`, provide an `assay.core.LmClient` layer; for `exec`, provide
 
 ### Evaluate a compiled program
 
-`evaluate` needs the task services plus a `Scorer` layer; concurrency is clamped to 1-64
-workers and never exceeds the number of examples:
+`evaluate` needs the task services plus a `Scorer` layer; concurrency is clamped to 1-128
+workers and never exceeds the number of examples. Workers run as scoped `fork` tasks, not
+through `std.tasks.for_n_bounded`, which caps at 64 workers in Blood 0.0.28:
 
 ```blood
 let metric = assay.metrics.parse_metric_config("exact_match:field=department")?
@@ -460,11 +542,11 @@ and `std.sys.MemFs`, as `packages/assay-lm/lm_tests.blood` does. The layer needs
 capabilities for its live and store layers, while its codecs and control helpers declare no
 effects.
 
-### DSPy 3.5 state format
+### Python and DSPy 3.5 interop
 
 DSPy 3.5 `.save("program.json")` stores learned state, not program architecture: the user must
-recreate the same program and call `.load(path)`. Assay's export writes that state-only shape.
-Each Assay module becomes one predictor key:
+recreate the same program and call `.load(path)`. Assay's `export-dspy` writes that state-only
+shape. Each Assay module becomes one top-level predictor key:
 
 ```json
 {
@@ -474,7 +556,10 @@ Each Assay module becomes one predictor key:
     "demos": [{ "ticket": "No invoice", "department": "billing" }],
     "signature": {
       "instructions": "Classify the ticket.",
-      "fields": [{ "prefix": "department:", "description": "Target team" }]
+      "fields": [
+        { "prefix": "ticket:", "description": "Customer ticket text" },
+        { "prefix": "department:", "description": "Target team" }
+      ]
     },
     "lm": null
   },
@@ -484,14 +569,46 @@ Each Assay module becomes one predictor key:
 }
 ```
 
-Assay does not support DSPy whole-program pickle directories. Field prefixes are simple
-`name:` labels today and may need alignment with a specific Python program's signature.
+DSPy 3.5.1 loads signature fields by position against the candidate signature, so Assay writes
+input fields first and output fields second; field descriptions and prefixes replace those on
+the Python signature. Loading needs a Python `dspy.Module` with the same flat predictor
+attribute name (`classify`) and matching signature fields in input/output order:
+
+```python
+import dspy
+
+class ClassifyTicket(dspy.Signature):
+    """Placeholder; load_state replaces this with the exported instruction."""
+    ticket: str = dspy.InputField(desc="Customer ticket text")
+    department: str = dspy.OutputField(desc="Target team")
+
+class TicketRouter(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.classify = dspy.Predict(ClassifyTicket)
+
+program = TicketRouter()
+program.load("dspy_state.json")
+# program.classify.signature.instructions and demos now come from Assay.
+```
+
+Export from the CLI with `assay export-dspy compiled.json -o dspy_state.json`; each example
+under `examples/` has a matching config for this state shape. For a `chain_of_thought` module,
+Assay exports the extra `reasoning` output in the signature field list, so the Python signature
+needs a matching field to keep positional alignment. `traces` and `train` are empty, demos are
+flat JSON objects with input and output keys merged, and `lm` is always `null`, so DSPy's
+default load does not restore an LM or endpoint. Only state-only `.json` files are supported,
+not DSPy whole-program pickle directories. Reverse import into Assay is library-only today
+(`assay.core.import_dspy_state` and `merge_dspy_states`, which read module ids, instructions,
+and demos but not field types); there is no `import-dspy` CLI command or Python wrapper yet.
+CI does not install DSPy, so Python loads are not covered by Blood tests.
 
 ## Design notes
 
 - **Blood 0.0.28 facts used here:** JSON comes from `std.json`; TOML, CSV, regex, HTTP, and
   SQLite come from first-party packages; the CLI uses `@derive(cli.Command)`; the evaluator
-  and optimizers use `std.tasks` (workers clamped to 1-64); storage uses `pkg/bsqlite`.
+  uses scoped `std.tasks` fork workers (clamped to 1-128; `for_n_bounded` caps at 64 in
+  0.0.28) and optimizers use `std.tasks`; storage uses `pkg/bsqlite`.
 - **Pure core:** `assay.core` declares `caps: []`. Execution effects are explicit `needs` clauses
   and tests provide deterministic layers.
 - **No stubs:** implemented code paths are covered by tests; untested edge cases and planned

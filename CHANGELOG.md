@@ -51,7 +51,8 @@ may change without notice.
 - `assay.opt` package (`packages/assay-opt`, namespace `assay.opt`, deps `assay.core`,
   `assay.metrics`, `assay.lm`; caps are the union of its dependencies' capabilities):
   - Bounded-concurrency evaluator (`evaluate`, `evaluate_with_progress`, `summarize`,
-    `percentile_ms`, `worker_count`) over `std.tasks.for_n_bounded` with 1-64 workers, progress
+    `percentile_ms`, `worker_count`) over a scoped `fork` worker pool with 1-128 workers and
+    dynamic example claiming (Blood 0.0.28's `std.tasks.for_n_bounded` caps at 64), progress
     callbacks on the caller thread, input-order results, zero-score capture of LM/scorer
     failures, and summary stats for mean score, pass rate, latency p50/p95/p99, cache hit rate,
     tokens, USD cost, and errors.
@@ -69,10 +70,11 @@ may change without notice.
     demos, introspective rule synthesis, candidate validation, and resume.
   - SQLite checkpoint/resume through `assay.lm`'s `runs`, `trials`, and `pareto_entries`
     tables; `checkpoint_db: ""` disables persistence.
-  - 13 offline deterministic tests using a scripted LM, `TicketScorer`, `MemFs`, and
+  - 14 offline deterministic tests using a scripted LM, `TicketScorer`, `MemFs`, and
     `PoolTasks`; each optimizer improves the synthetic ticket task from 0.5 to 1.0 with fixed
-    seeds. Tests cover evaluator summaries/progress/bounded concurrency, LM/scorer failure
-    capture, `Scorer.Metric` (`llm_judge`) and `Scorer.MetricExec` (`exec`), BootstrapFewShot/
+    seeds. Tests cover evaluator summaries/progress/bounded concurrency (including >64
+    concurrent workers with input order preserved and load balancing when an example blocks),
+    LM/scorer failure capture, `Scorer.Metric` (`llm_judge`) and `Scorer.MetricExec` (`exec`), BootstrapFewShot/
     BootstrapRS resume and corrupt-checkpoint rejection, MIPROv2 resume, GEPA
     frontier/lineage/budgets and resume, and SIMBA winning demos/synthesis/resume.
 - `assay.cli` package (`packages/assay-cli`, namespace `assay.cli`, entry `assay.cli.main`, deps
@@ -111,15 +113,59 @@ may change without notice.
   `http`'s `schedule` and `tls.io` transitive dependencies, and `package.lock` pins `tls` to
   the toolchain tag.
 - Local mock-server benchmark scripts and measured Assay vs DSPy 3.5.1 overhead results in
-  `benchmarks/` and README Speed (`docs/widgets/` charts).
+  `benchmarks/` and README Speed (`docs/widgets/` charts). `benchmarks/run_bench.py` accepts
+  `--concurrency` lists and records peak RSS and binary size; the 2,000-example scale run is in
+  `benchmarks/results/bench_scale.json`.
+- `assay.cli.bench.main` (`packages/assay-cli/bench_main.blood`), a benchmark-only entry that
+  enables cleartext loopback/private HTTP for the local mock server; the default
+  `assay.cli.main` entry keeps HTTPS-only, private-address-refusing transport.
+- `examples/` with `ticket-router`, `json-extractor`, and `math-cot` projects (each 32 train
+  and 32 validation rows) plus `examples/verify.py` for offline `eval`, `run`, `optimize`,
+  `export-dspy`, and `diff` checks against a deterministic mock LLM.
+- `SKILL.md` for coding agents, and expanded README Python/DSPy 3.5 interop documentation
+  covering state-only export, matching DSPy module/signature field order, chain-of-thought
+  `reasoning`, metadata, and unsupported pickle directories.
 - Open-source project files: README, roadmap, contributing guide, code of conduct, security
   policy, CI workflow, lint config, issue templates, and MIT license.
 - Blood workspace pinned to toolchain `0.0.28` with locked first-party dependencies.
 
+### Fixed
+
+- `export-dspy` now writes signature fields input-first then output-first so DSPy 3.5.1
+  positional `Signature.load_state` assigns field prefixes and descriptions to the correct
+  fields; the Blood export test asserts the field order.
+
+### Changed
+
+- Evaluator worker clamp raised from 64 to 128 workers (still capped by example count), with
+  tests for the 128 clamp; CLI help and docs updated to 1-128.
+- Evaluator now uses a scoped `fork` worker pool instead of `std.tasks.for_n_bounded`, whose
+  runtime caps workers at 64 (`PAR_MAX_RUNS`) in Blood 0.0.28. Workers claim the next example
+  index from a shared atomic counter and the main thread restores input order, so the 65-128
+  worker range is truly concurrent and a slow request does not block idle workers. The
+  2,000-example benchmark at concurrency 128 dropped from about 0.80 s to 0.416 s (4,803
+  examples/s). Added regression assertions for more than 64 concurrent workers, result order,
+  and dynamic load balancing with a blocked example.
+- Checked blood.so (home, learn, packages, collections/http, and project pages including
+  `anomalyco/blood-benchmarks`): no existing Assay listing; its HTTP benchmark project uses
+  `--lto thin`, which the README benchmark build follows.
+- `benchmarks/run_bench.py` supports comma-separated `--concurrency` values limited to 1-128,
+  `--file-name`, peak RSS measurement per side, and binary size reporting. It now parses every
+  evaluation output, requires a 1.0 `mean_score` on both sides plus zero Assay errors, and
+  records the checked scores in result JSON; `benchmarks/dspy_eval.py` normalizes DSPy 3.5.1's
+  0-100 score to a 0-1 `mean_score` and reports `score_percent`. The 500-example run now
+  includes concurrency 16, 64, and 128; both `results/bench.json` and
+  `results/bench_scale.json` were rerun with the scoped fork pool and the `--opt 3 --lto thin`
+  benchmark build (8.07 MB), and the README Speed charts and tables were updated from the new
+  measurements.
+- README now leads with the measured speed selling point and generated dark-theme PNG images:
+  `docs/speed-hero.png` and `docs/widgets/{throughput,scale,cold-start}.png`.
+  `benchmarks/make_widgets.py` renders them from `bench.json` and `bench_scale.json` (replacing
+  the plain SVG charts).
+
 ### Not yet available
 
-- TUI dashboard, C ABI/shared library, Python wrapper, examples, and `SKILL.md`. See
-  [PLAN.md](PLAN.md).
+- TUI dashboard, C ABI/shared library, and Python wrapper. See [PLAN.md](PLAN.md).
 - Live-provider integration tests (all LM, optimizer, and CLI tests use offline stubs,
   scripted LMs, and unit inputs), and live optimizer quality measurements.
 - Optimizer coverage is single-module only; GEPA's `max_usd` is checked between calls rather

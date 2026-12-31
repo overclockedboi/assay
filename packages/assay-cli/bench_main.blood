@@ -1,0 +1,15 @@
+/// Benchmark-only CLI entry point that permits cleartext HTTP and
+/// loopback/private addresses for local mock-server runs.
+///
+/// Build with `blood build assay.cli.bench.main --opt 3 --lto thin -o /tmp/assay-bench-bin`.
+namespace assay.cli.bench
+
+/// Run the Assay CLI with a loopback-enabled HTTP client. The default
+/// `assay.cli.main` entry keeps fail-closed HTTPS-only transport.
+pub fn main() -> u8 {
+    let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config), tls.Unaudited } {
+        let words = std.os.args()
+        assay.cli.exec_words(words)
+    }
+}

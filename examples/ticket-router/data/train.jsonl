@@ -1,0 +1,32 @@
+{"id": "train-billing-01", "inputs": {"ticket": "My invoice shows the wrong total."}, "expected": {"department": "billing"}}
+{"id": "train-billing-02", "inputs": {"ticket": "Please refund the duplicate payment on my card."}, "expected": {"department": "billing"}}
+{"id": "train-billing-03", "inputs": {"ticket": "I was overcharged on my last invoice."}, "expected": {"department": "billing"}}
+{"id": "train-billing-04", "inputs": {"ticket": "My subscription charge is higher than expected."}, "expected": {"department": "billing"}}
+{"id": "train-billing-05", "inputs": {"ticket": "The receipt does not match my card payment."}, "expected": {"department": "billing"}}
+{"id": "train-billing-06", "inputs": {"ticket": "I need a refund for this billing error."}, "expected": {"department": "billing"}}
+{"id": "train-billing-07", "inputs": {"ticket": "There is an unknown charge on my card."}, "expected": {"department": "billing"}}
+{"id": "train-billing-08", "inputs": {"ticket": "Please send a corrected invoice for my payment."}, "expected": {"department": "billing"}}
+{"id": "train-technical-01", "inputs": {"ticket": "The app crashes when I open the dashboard."}, "expected": {"department": "technical"}}
+{"id": "train-technical-02", "inputs": {"ticket": "I get a 500 error when I load the dashboard."}, "expected": {"department": "technical"}}
+{"id": "train-technical-03", "inputs": {"ticket": "The API returns a timeout error."}, "expected": {"department": "technical"}}
+{"id": "train-technical-04", "inputs": {"ticket": "Sync is broken and shows an error."}, "expected": {"department": "technical"}}
+{"id": "train-technical-05", "inputs": {"ticket": "The dashboard stays on the loading screen."}, "expected": {"department": "technical"}}
+{"id": "train-technical-06", "inputs": {"ticket": "I found a bug in the login page."}, "expected": {"department": "technical"}}
+{"id": "train-technical-07", "inputs": {"ticket": "The mobile app crashes after the update."}, "expected": {"department": "technical"}}
+{"id": "train-technical-08", "inputs": {"ticket": "The reporting API throws an exception."}, "expected": {"department": "technical"}}
+{"id": "train-account-01", "inputs": {"ticket": "I need to reset my password."}, "expected": {"department": "account"}}
+{"id": "train-account-02", "inputs": {"ticket": "Please update the email address on my account."}, "expected": {"department": "account"}}
+{"id": "train-account-03", "inputs": {"ticket": "I cannot change my username in the profile."}, "expected": {"department": "account"}}
+{"id": "train-account-04", "inputs": {"ticket": "My two-factor code is not accepted."}, "expected": {"department": "account"}}
+{"id": "train-account-05", "inputs": {"ticket": "My account is locked after too many attempts."}, "expected": {"department": "account"}}
+{"id": "train-account-06", "inputs": {"ticket": "I want to update my profile photo."}, "expected": {"department": "account"}}
+{"id": "train-account-07", "inputs": {"ticket": "Please resend the verification code."}, "expected": {"department": "account"}}
+{"id": "train-account-08", "inputs": {"ticket": "I need to change my security settings."}, "expected": {"department": "account"}}
+{"id": "train-other-01", "inputs": {"ticket": "I have feedback about the welcome page."}, "expected": {"department": "other"}}
+{"id": "train-other-02", "inputs": {"ticket": "I want to submit a feature request for dark mode."}, "expected": {"department": "other"}}
+{"id": "train-other-03", "inputs": {"ticket": "Our company is interested in a partnership."}, "expected": {"department": "other"}}
+{"id": "train-other-04", "inputs": {"ticket": "A reporter from the press would like a comment."}, "expected": {"department": "other"}}
+{"id": "train-other-05", "inputs": {"ticket": "I have a suggestion for your accessibility options."}, "expected": {"department": "other"}}
+{"id": "train-other-06", "inputs": {"ticket": "We would like to sponsor an event."}, "expected": {"department": "other"}}
+{"id": "train-other-07", "inputs": {"ticket": "I am asking about careers at your company."}, "expected": {"department": "other"}}
+{"id": "train-other-08", "inputs": {"ticket": "Please send this legal notice to the right team."}, "expected": {"department": "other"}}

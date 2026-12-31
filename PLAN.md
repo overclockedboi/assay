@@ -57,13 +57,13 @@ assay/
 │   ├── assay-metrics/           # IMPLEMENTED
 │   ├── assay-lm/                # IMPLEMENTED
 │   ├── assay-opt/               # IMPLEMENTED
-│   ├── assay-cli/               # IMPLEMENTED (offline-tested commands)
+│   ├── assay-cli/               # IMPLEMENTED (offline-tested commands + loopback benchmark entry)
 │   └── assay-ffi/               # planned
 ├── python/assay_opt/            # planned ctypes wrapper
-├── benchmarks/                  # local mock-server benchmark (present)
-├── examples/                    # planned ticket-router, json-extractor, math-cot
+├── benchmarks/                  # local mock-server benchmarks (500 and 2,000 examples)
+├── examples/                    # IMPLEMENTED ticket-router, json-extractor, math-cot + verify.py
 ├── README.md
-├── SKILL.md                     # planned agent skill
+├── SKILL.md                     # IMPLEMENTED coding-agent guide
 └── PLAN.md
 ```
 
@@ -96,8 +96,10 @@ Known limits in Phase 1:
 - `FieldType.List` is a JSON array field; recursive typed lists are not implemented.
 - ReAct parses XML-style final answers; the tool protocol is simple and has no rich typed tool
   arguments yet. Only the success path of a tool call is tested.
-- DSPy import/export is covered by round-trip tests in Blood, not yet against live Python
-  `dspy 3.5.1`. Field prefixes may need alignment per program.
+- DSPy import/export is covered by Blood round-trip tests, and the README documents loading
+  exported state in Python; CI does not install `dspy`, so Python loads are not automated in
+  CI. Signature fields export input-first then output-first to match DSPy 3.5.1 positional
+  loading; prefixes are lowercase `name:` labels.
 - TOML metric and optimizer sections are not parsed yet.
 
 Gate: `blood check`, `blood test`, and `blood lint` pass.
@@ -167,8 +169,10 @@ advice-level findings remain).
 `assay.lm`; caps are the union of its dependencies: `Clock`, `Env`, `Fs`, `Net`, `Process`,
 `Random`, `Scheduler`, `Stdio`):
 
-- **Evaluator** (`evaluator.blood`): `evaluate` and `evaluate_with_progress` use
-  `std.tasks.for_n_bounded` with 1-64 workers, never more than the example count. LM and scorer
+- **Evaluator** (`evaluator.blood`): `evaluate` and `evaluate_with_progress` use scoped
+  `fork` tasks with 1-128 workers, never more than the example count; workers claim example
+  indices from a shared atomic counter and results are restored to input order, which avoids
+  stragglers and bypasses Blood 0.0.28's `std.tasks.for_n_bounded` 64-worker cap. LM and scorer
   failures are captured as zero-score `ExampleResult` errors; result order is preserved.
   `EvalSummary` reports mean score, pass rate, nearest-rank latency p50/p95/p99, cache hit rate
   (cached prompt tokens / prompt tokens), prompt/completion/cached tokens, USD cost, and errors.
@@ -208,9 +212,11 @@ advice-level findings remain).
   `checkpoint_db: ""` disables persistence. These are separate SQL writes, not one
   transaction, so a crash between writes can leave a trial row newer than its run checkpoint.
   BootstrapFewShot/BootstrapRS resume rejects a corrupt saved program payload.
-- **Thirteen offline deterministic tests** (`opt_tests.blood`): summary/percentiles, progress
+- **Fourteen offline deterministic tests** (`opt_tests.blood`): summary/percentiles, progress
   callbacks, `Scorer.Metric` with `llm_judge`, `Scorer.MetricExec` with `exec`, LM/scorer
-  failure capture, bounded concurrency, BootstrapFewShot and BootstrapRS with persistence and
+  failure capture, bounded concurrency (including >64 concurrent workers with input order
+  preserved and dynamic load balancing when one example blocks), BootstrapFewShot and
+  BootstrapRS with persistence and
   resume, corrupt-checkpoint rejection, MIPROv2 with resume, GEPA frontier/lineage/resume and
   all three budgets (including post-reflection USD stopping), and SIMBA winning demos/synthesis/
   resume. On the synthetic ticket-classification task every optimizer improves validation from
@@ -238,7 +244,7 @@ Known limits in Phase 3:
   `runs` rows.
 - Progress callbacks run after worker-sized batches complete, not from worker threads.
 
-Gate: `blood check`, `blood test` (43 tests total), and `blood lint` pass (exit 0; only
+Gate: `blood check`, `blood test` (44 tests total), and `blood lint` pass (exit 0; only
 advice-level findings remain).
 
 ### Phase 4: `assay-cli` commands implemented; TUI, `assay-ffi`, Python wrapper planned
@@ -257,7 +263,7 @@ Implemented in `packages/assay-cli` (namespace `assay.cli`, entry `assay.cli.mai
   with `Scorer.MetricExec` and prints JSON (`program`, `metric`, `source`, `summary`, and
   optional per-example `results`). The default metric is `exact_match` on the first module
   output field; `--max-concurrency` overrides `lm.max_concurrency` (0 maps to 1, evaluator
-  clamps to 1-64).
+  clamps to 1-128).
 - `assay optimize` dispatches all five optimizers (`bootstrap_few_shot`, `bootstrap_rs` stored
   as `bootstrap_random_search`, `mipro_v2`, `gepa`, `simba`) with common flags `--config`,
   `--train`, `--val`, `--metric`, `--optimizer`, `--out`, `--checkpoint-db`, `--run-id`,
@@ -296,7 +302,7 @@ Implemented in `packages/assay-cli` (namespace `assay.cli`, entry `assay.cli.mai
   `reflection_lm` match/mismatch handling, explicit `--compiled` and default `compiled.json`,
   unknown-optimizer handling, missing/invalid config/dataset/metric/API-key/compiled-state/
   cache errors, `diff` (adapter, history, signatures, module order), and `export-dspy`
-  stdout/file output. Existing 43 tests still pass, for 53 total.
+  stdout/file output. Existing 44 tests still pass, for 54 total.
 
 Known limits of the implemented CLI:
 
@@ -320,23 +326,50 @@ Still planned for this phase:
 - `python/assay_opt`: stdlib `ctypes` and `json` only; `evaluate`, `optimize`, and
   `load_dspy_state`.
 
-Gate for the CLI subset: `blood check`, `blood test` (53 tests), `blood lint` exit 0 with no
+Gate for the CLI subset: `blood check`, `blood test` (54 tests), `blood lint` exit 0 with no
 warnings, and `blood build assay.cli.main` succeed. Full Phase 4 gate including TUI, FFI, and
 Python smoke tests remains pending.
 
-### Phase 5: Benchmarks, examples, docs - benchmark present; examples and SKILL planned
+### Phase 5: Benchmarks, examples, docs - implemented
 
-- A local HTTP mock LLM server and Assay vs DSPy 3.5.1 benchmark scripts and results are
-  present in `benchmarks/`, with measured overhead numbers in README's Speed section. They
-  compare 500 examples at concurrency 16 and 64 using a 20 ms mock latency, no response cache,
-  XMLAdapter, and 100% exact match, using a separate Assay benchmark build that enables
-  loopback HTTP; the default CLI remains HTTPS-only.
-- Still planned: broader workloads (2,000 examples, concurrency 128, peak RSS, binary size),
-  examples (`ticket-router`, `json-extractor`, `math-cot` with 30-50 train/validation rows),
-  Python interop documentation, and `SKILL.md` for coding agents.
-
-Final gate: full check, test, lint, build; run the benchmark; verify every example; no stubs
-or warnings.
+- `benchmarks/` contains the local HTTP mock LLM server and Assay vs DSPy 3.5.1 benchmark
+  scripts. The 500-example baseline (concurrency 16, 64, and 128) is in
+  `benchmarks/results/bench.json`; the 2,000-example scale run (concurrency 16, 64, and 128,
+  median of 3 runs, peak RSS, and binary size) is in `benchmarks/results/bench_scale.json`.
+  Measured numbers are in README's Speed section. Both use a 20 ms mock latency, no response
+  cache, XMLAdapter, and 100% exact match; `run_bench.py` parses every evaluation output,
+  requires `mean_score` 1.0 on both sides plus zero Assay errors, records scores in the JSON,
+  and limits `--concurrency` to 1-128 to match the evaluator clamp. A separate loopback entry `assay.cli.bench.main`
+  (`packages/assay-cli/bench_main.blood`) enables cleartext loopback/private HTTP for local
+  mock servers; the default CLI remains HTTPS-only. The evaluator worker clamp was raised
+  from 64 to 128, but Blood 0.0.28's `for_n_bounded` still capped real workers at 64; the
+  evaluator now uses a scoped `fork` pool with dynamic example claiming, a regression test
+  checks >64 concurrent workers with input order and load balancing, and the 2,000-example
+  concurrency-128 median dropped from about 0.80 s to 0.416 s (4,803 examples/s) using the
+  `--opt 3 --lto thin` benchmark build (`--lto thin` was a small secondary gain over the
+  default build). Local Blood 0.0.28 docs and blood.so were checked: blood.so has no existing
+  Assay listing, but its HTTP benchmark project supports the `--lto thin` guidance. All
+  product code is Blood; Python is only for the DSPy 3.5.1 comparison and local
+  benchmark/example harness.
+- `examples/` contains `ticket-router`, `json-extractor`, and `math-cot`. Each has
+  `assay.toml`, 32 training rows, 32 validation rows (within the requested 30-50 per split),
+  and a README with live-provider commands. `examples/verify.py` checks split sizes, unique
+  ids, and JSON shape, then runs `eval`, `run`, `optimize`, `export-dspy`, and `diff` on
+  temporary copies against the local mock server through the real CLI binary.
+- Python interop documentation in README covers `assay export-dspy`, loading the state into a
+  matching DSPy 3.5.1 `dspy.Module` with input-first/output-second signature order,
+  `chain_of_thought`'s extra `reasoning` field, empty `traces`/`train`, flattened demos,
+  `lm: null`, library-only reverse import, and unsupported whole-program pickle directories.
+  The export field order was corrected from output-first to input-first to match DSPy 3.5.1
+  positional loading.
+- `SKILL.md` gives coding agents commands, config schema, metrics, optimizer options,
+  examples, verification steps, limits, and repository rules.
+- Final gate: `blood check`, `blood test` (54 tests), `blood lint` (exit 0, 0 warnings),
+  `blood build assay.cli.main`, and `blood build assay.cli.bench.main` (including the
+  `--opt 3 --lto thin` benchmark build) pass; both benchmarks were rerun at concurrency
+  16/64/128; all three examples pass `examples/verify.py`; no stubs or warnings. Live-provider throughput and optimizer quality
+  were not measured; no live provider calls are part of the gates.
+- Not in Phase 5: TUI, `assay-ffi`, and the Python wrapper remain planned Phase 4 items.
 
 ## 5. Quality rules
 

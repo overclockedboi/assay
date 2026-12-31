@@ -71,12 +71,16 @@ def main():
     t0 = time.perf_counter()
     score = evaluator(predict)
     elapsed = time.perf_counter() - t0
+    # DSPy 3.5.1 returns an EvaluationResult whose score is a 0-100 percentage;
+    # report mean_score on the same 0-1 scale as Assay and keep the raw percentage.
+    score_percent = float(score)
     print(
         json.dumps(
             {
                 "examples": len(rows),
                 "concurrency": args.concurrency,
-                "mean_score": float(score),
+                "mean_score": score_percent / 100.0,
+                "score_percent": score_percent,
                 "wall_s": elapsed,
                 "examples_per_s": len(rows) / elapsed if elapsed > 0 else 0.0,
             }

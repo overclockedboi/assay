@@ -215,7 +215,12 @@ test "compiled program json and dspy export" {
     let v = std.json.Value.parse(dspy)?
     let pred = obj_get(v.clone(), "classify")
     assert pred.is_object()
-    assert obj_get(obj_get(pred.clone(), "signature"), "instructions").as_str() == .Some("Classify into a department.")
+    let signature = obj_get(pred.clone(), "signature")
+    assert obj_get(signature.clone(), "instructions").as_str() == .Some("Classify into a department.")
+    let exported_fields = obj_get(signature, "fields")
+    assert exported_fields.len() == 2
+    assert obj_get(arr_get(exported_fields.clone(), 0), "prefix").as_str() == .Some("ticket:")
+    assert obj_get(arr_get(exported_fields.clone(), 1), "prefix").as_str() == .Some("department:")
     let demos = obj_get(pred.clone(), "demos")
     assert demos.len() == 1
     assert obj_get(arr_get(demos, 0), "department").as_str() == .Some("billing")

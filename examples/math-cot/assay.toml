@@ -1,0 +1,24 @@
+[program]
+name = "math-cot"
+adapter = "xml"
+
+[lm]
+provider = "openai"
+model = "gpt-4o-mini"
+base_url = "https://api.openai.com/v1"
+temperature = 0.0
+max_concurrency = 8
+rpm_limit = 0
+tpm_limit = 0
+cache_db = ".assay/cache.sqlite"
+
+[[modules]]
+id = "solve"
+kind = "chain_of_thought"
+instruction = "Solve the arithmetic expression step by step."
+inputs = [
+  { name = "problem", type = "string", desc = "Arithmetic problem" }
+]
+outputs = [
+  { name = "answer", type = "string", desc = "Final numeric answer" }
+]

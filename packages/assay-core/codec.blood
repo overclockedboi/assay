@@ -45,13 +45,15 @@ fn dspy_signature(state: ModuleState) -> std.json.Value {
     let fields = std.buf.new<std.json.Value>()
     match state.signature {
         .Some(sig) => {
-            for f in sig.outputs.clone() {
+            // DSPy loads signature fields by position against the candidate signature,
+            // whose field order is inputs first, then outputs.
+            for f in sig.inputs.clone() {
                 let fo = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
                 fo.push("prefix", string_value("${f.name}:"))
                 fo.push("description", string_value(f.desc))
                 std.buf.push(mut fields, fo.finish())
             }
-            for f in sig.inputs.clone() {
+            for f in sig.outputs.clone() {
                 let fo = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
                 fo.push("prefix", string_value("${f.name}:"))
                 fo.push("description", string_value(f.desc))

@@ -156,19 +156,38 @@ fn evaluate_one(
     }
 }
 
-/// Clamp a requested concurrency to the supported range: 1 worker up to 64 workers,
+/// Clamp a requested concurrency to the supported range: 1 worker up to 128 workers,
 /// and no more workers than examples.
 pub fn worker_count(max_concurrency: u64, example_count: u64) -> u64 {
     if example_count == 0 {
         return 1
     }
-    let requested = if max_concurrency == 0 { 1 } else if max_concurrency > 64 { 64 } else { max_concurrency }
+    let requested = if max_concurrency == 0 { 1 } else if max_concurrency > 128 { 128 } else { max_concurrency }
     if requested > example_count { example_count } else { requested }
+}
+
+fn evaluate_slice(
+    spec: assay.core.ProgramSpec,
+    program: assay.core.CompiledProgram,
+    examples: [assay.core.Example],
+    start: u64,
+    end: u64,
+) -> Vec<ExampleResult> needs { assay.core.LmClient, assay.core.ToolRunner, Scorer } {
+    let out = Vec.new<ExampleResult>()
+    for i in start..end {
+        out.push(evaluate_one(spec, program, examples[i].clone()))
+    }
+    out
 }
 
 /// Evaluate a compiled program on examples with bounded concurrency. Per-example LM and
 /// scorer failures are captured as zero-score results with an error message; they do not
 /// abort the evaluation. Results keep input order.
+///
+/// Blood 0.0.28's `std.tasks.for_n_bounded` caps workers at `PAR_MAX_RUNS` (64). To make
+/// the 1-128 worker range real, `workers` scoped `fork` tasks claim the next example index
+/// from a shared atomic counter; a slow request therefore does not block an idle worker.
+/// Each task returns `(index, result)` pairs and the main thread restores input order.
 pub fn evaluate(
     spec: assay.core.ProgramSpec,
     program: assay.core.CompiledProgram,
@@ -180,16 +199,55 @@ pub fn evaluate(
         return EvalReport { summary: zero_summary(), results: Vec.new<ExampleResult>() }
     }
     let workers = worker_count(max_concurrency, count)
-    let results = std.tasks.for_n_bounded<ExampleResult>(count, workers, { i =>
-        let example = examples[i].clone()
-        evaluate_one(spec.clone(), program.clone(), example)
-    })
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let results = if workers <= 1 {
+        evaluate_slice(spec, program, examples.view_of(), 0, count)
+    } else {
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<(u64, ExampleResult)>, std.tasks.NoError>> =
+                Vec.new_linear<std.tasks.Task<Vec<(u64, ExampleResult)>, std.tasks.NoError>>()
+            for _w in 0..workers {
+                let t: std.tasks.Task<Vec<(u64, ExampleResult)>, std.tasks.NoError> = fork {
+                    let chunk = Vec.new<(u64, ExampleResult)>()
+                    let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    while i < count {
+                        chunk.push((i, evaluate_one(spec, program, examples[i].clone())))
+                        i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    }
+                    chunk
+                }
+                tasks.push_linear(move t)
+            }
+            let slots: Vec<Option<ExampleResult>> = Vec.with_capacity(count)
+            for _ in 0..count {
+                slots.push(Option.None)
+            }
+            Vec.drain_with<std.tasks.Task<Vec<(u64, ExampleResult)>, std.tasks.NoError>>(
+                move tasks,
+                |move t: std.tasks.Task<Vec<(u64, ExampleResult)>, std.tasks.NoError>| {
+                    let chunk = std.tasks.Task.join_ok<Vec<(u64, ExampleResult)>>(move t)
+                    for item in move chunk {
+                        let (idx, result) = item
+                        slots[idx] = Option.Some(result)
+                    }
+                },
+            )
+            let all_results = Vec.new<ExampleResult>()
+            for slot in move slots {
+                match slot {
+                    .Some(r) => all_results.push(r),
+                    .None => assert false,
+                }
+            }
+            all_results
+        }
+    }
     let summary = summarize(results.clone())
     EvalReport { summary: summary, results: results }
 }
 
 /// Evaluate with progress callbacks. Examples run in batches of `max_concurrency` (clamped
-/// to 1..64) through `std.tasks`, so concurrency stays bounded and progress callbacks run
+/// to 1..128) through `std.tasks`, so concurrency stays bounded and progress callbacks run
 /// on the caller thread after each completed example in a batch. The callback receives
 /// `(completed, total, mean_score_so_far)`.
 pub fn evaluate_with_progress(

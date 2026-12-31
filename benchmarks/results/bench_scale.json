@@ -1,0 +1,133 @@
+{
+  "date": "2026-12-31",
+  "hardware": "arm64 / Darwin 27.4.0",
+  "blood": "0.0.28",
+  "python": "Python 3.13.3",
+  "dspy": "3.5.1",
+  "mock_latency_ms": 20.0,
+  "examples": 2000,
+  "reps": 3,
+  "assay_binary_bytes": 8458252,
+  "assay_binary_mb": 8.07,
+  "runs": {
+    "c16": {
+      "assay": [
+        3.3524,
+        3.2014,
+        3.0426
+      ],
+      "dspy": [
+        4.1429,
+        3.9178,
+        3.8138
+      ]
+    },
+    "c64": {
+      "assay": [
+        0.8662,
+        0.7804,
+        0.7891
+      ],
+      "dspy": [
+        2.1541,
+        2.3112,
+        2.2051
+      ]
+    },
+    "c128": {
+      "assay": [
+        0.4708,
+        0.4164,
+        0.4152
+      ],
+      "dspy": [
+        2.1528,
+        2.1883,
+        2.1612
+      ]
+    }
+  },
+  "scores": {
+    "c16": {
+      "assay": {
+        "count": 2000,
+        "mean_score": 1.0,
+        "errors": 0
+      },
+      "dspy": {
+        "examples": 2000,
+        "mean_score": 1.0
+      }
+    },
+    "c64": {
+      "assay": {
+        "count": 2000,
+        "mean_score": 1.0,
+        "errors": 0
+      },
+      "dspy": {
+        "examples": 2000,
+        "mean_score": 1.0
+      }
+    },
+    "c128": {
+      "assay": {
+        "count": 2000,
+        "mean_score": 1.0,
+        "errors": 0
+      },
+      "dspy": {
+        "examples": 2000,
+        "mean_score": 1.0
+      }
+    }
+  },
+  "assay_cold_start_ms": 3.8,
+  "dspy_import_ms": 29.8,
+  "peak_rss_mb": {
+    "c16": {
+      "assay": 44.0,
+      "dspy": 101.9
+    },
+    "c64": {
+      "assay": 51.2,
+      "dspy": 108.5
+    },
+    "c128": {
+      "assay": 58.7,
+      "dspy": 114.2
+    }
+  },
+  "summary": {
+    "c16": {
+      "concurrency": 16,
+      "assay_wall_s": 3.201,
+      "dspy_wall_s": 3.918,
+      "assay_examples_per_s": 624.7,
+      "dspy_examples_per_s": 510.5,
+      "speedup": 1.22,
+      "assay_peak_rss_mb": 44.0,
+      "dspy_peak_rss_mb": 101.9
+    },
+    "c64": {
+      "concurrency": 64,
+      "assay_wall_s": 0.789,
+      "dspy_wall_s": 2.205,
+      "assay_examples_per_s": 2534.5,
+      "dspy_examples_per_s": 907.0,
+      "speedup": 2.79,
+      "assay_peak_rss_mb": 51.2,
+      "dspy_peak_rss_mb": 108.5
+    },
+    "c128": {
+      "concurrency": 128,
+      "assay_wall_s": 0.416,
+      "dspy_wall_s": 2.161,
+      "assay_examples_per_s": 4803.1,
+      "dspy_examples_per_s": 925.4,
+      "speedup": 5.19,
+      "assay_peak_rss_mb": 58.7,
+      "dspy_peak_rss_mb": 114.2
+    }
+  }
+}
