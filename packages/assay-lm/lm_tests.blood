@@ -1,0 +1,544 @@
+namespace assay.lm
+
+fn test_request() -> assay.core.LmRequest {
+    let msgs = Vec.new<assay.core.Message>()
+    msgs.push(assay.core.Message { role: "system", content: "Be brief." })
+    msgs.push(assay.core.Message { role: "user", content: "Say hello." })
+    assay.core.LmRequest {
+        provider: "openai",
+        model: "gpt-test",
+        messages: msgs,
+        temperature: 0.2,
+        max_tokens: 32,
+        seed: .Some(7),
+    }
+}
+
+fn test_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn test_jstr(v: std.json.Value, key: str) -> str {
+    test_jget(v, key).as_str() ?? ""
+}
+
+fn header_value(pairs: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in pairs.clone() {
+        if k == name {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+fn near(a: f64, b: f64) -> bool {
+    let d = a - b
+    let abs = if d < 0.0 { -d } else { d }
+    abs < 1e-9
+}
+
+/// 1=Http, 2=Network, 3=RateLimited, 4=Parse, 5=Auth, 6=Unsupported, 7=Budget.
+fn lm_error_tag(err: assay.core.LmError) -> u64 {
+    match err {
+        .Http { .. } => 1,
+        .Network { .. } => 2,
+        .RateLimited { .. } => 3,
+        .Parse { .. } => 4,
+        .Auth { .. } => 5,
+        .Unsupported { .. } => 6,
+        .Budget { .. } => 7,
+    }
+}
+
+fn lm_error_text(err: assay.core.LmError) -> str {
+    match err {
+        .Http { status, message } => "http $status: $message",
+        .Network { message } => message.clone(),
+        .RateLimited { retry_after_ms } => match retry_after_ms {
+            .Some(ms) => "rate limited after $ms ms",
+            .None => "rate limited",
+        },
+        .Parse { message } => message.clone(),
+        .Auth { message } => message.clone(),
+        .Unsupported { message } => message.clone(),
+        .Budget { message } => message.clone(),
+    }
+}
+
+test "provider endpoints and auth headers" {
+    assert canonical_provider("OpenAI")? == "openai"
+    assert canonical_provider("compatible")? == "openai"
+    assert canonical_provider("google")? == "gemini"
+    let bad: u64 = try { let _ = canonical_provider("mystery")?; 0 } catch { err => lm_error_tag(err) }
+    assert bad == 6
+    assert default_base_url("openai")? == "https://api.openai.com/v1"
+    assert provider_url("openai", "", "gpt-4o-mini")? == "https://api.openai.com/v1/chat/completions"
+    assert provider_url("openai", "http://localhost:8000/v1/", "m")? == "http://localhost:8000/v1/chat/completions"
+    assert provider_url("anthropic", "https://api.anthropic.com", "claude-x")? == "https://api.anthropic.com/v1/messages"
+    assert provider_url("anthropic", "https://proxy.test/v1", "claude-x")? == "https://proxy.test/v1/messages"
+    assert provider_url("gemini", "", "gemini-2.0-flash")? == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+    let openai = header_pairs("openai", "sk-abc")?
+    assert header_value(openai.clone(), "Authorization") == "Bearer sk-abc"
+    assert header_value(openai, "Content-Type") == "application/json"
+    let anthropic = header_pairs("anthropic", "ak-1")?
+    assert header_value(anthropic.clone(), "x-api-key") == "ak-1"
+    assert header_value(anthropic, "anthropic-version") == "2023-06-01"
+    let gemini = header_pairs("gemini", "gk-1")?
+    assert header_value(gemini, "x-goog-api-key") == "gk-1"
+    let missing: u64 = try { let _ = header_pairs("openai", "")?; 0 } catch { err => lm_error_tag(err) }
+    assert missing == 5
+    let injected: u64 = try { let _ = header_pairs("openai", "sk\r\nX: y")?; 0 } catch { err => lm_error_tag(err) }
+    assert injected == 5
+}
+
+test "request bodies encode for all providers" {
+    let req = test_request()
+    let oa = std.json.Value.parse(encode_request_body("openai", req.clone())?)?
+    assert test_jstr(oa.clone(), "model") == "gpt-test"
+    assert test_jget(oa.clone(), "temperature").as_f64() == .Some(0.2)
+    let oa_msgs = test_jget(oa.clone(), "messages")
+    assert oa_msgs.len() == 2
+    assert test_jget(oa, "seed").as_u64() == .Some(7)
+
+    let an = std.json.Value.parse(encode_request_body("anthropic", req.clone())?)?
+    assert test_jstr(an.clone(), "system") == "Be brief."
+    assert test_jget(an.clone(), "max_tokens").as_u64() == .Some(32)
+    let an_msgs = test_jget(an.clone(), "messages")
+    assert an_msgs.len() == 1
+    match an_msgs.at_view(0) {
+        .Some(m) => {
+            assert test_jstr(m.to_owned(), "role") == "user"
+            assert test_jstr(m.to_owned(), "content") == "Say hello."
+        },
+        .None => assert false,
+    }
+    match an.get_view("seed") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+
+    let gm = std.json.Value.parse(encode_request_body("google", req.clone())?)?
+    let sys_parts = test_jget(test_jget(gm.clone(), "systemInstruction"), "parts")
+    assert sys_parts.len() == 1
+    match sys_parts.at_view(0) {
+        .Some(part) => assert test_jstr(part.to_owned(), "text") == "Be brief.",
+        .None => assert false,
+    }
+    let contents = test_jget(gm.clone(), "contents")
+    assert contents.len() == 1
+    match contents.at_view(0) {
+        .Some(c) => assert test_jstr(c.to_owned(), "role") == "user",
+        .None => assert false,
+    }
+    let gen = test_jget(gm.clone(), "generationConfig")
+    assert test_jget(gen.clone(), "maxOutputTokens").as_u64() == .Some(32)
+    assert test_jget(gen, "seed").as_u64() == .Some(7)
+
+    let empty = assay.core.LmRequest {
+        provider: "openai",
+        model: "m",
+        messages: Vec.new<assay.core.Message>(),
+        temperature: 0.0,
+        max_tokens: 0,
+        seed: .None,
+    }
+    let no_msgs: u64 = try { let _ = encode_request_body("openai", empty)?; 0 } catch { err => lm_error_tag(err) }
+    assert no_msgs == 4
+    let sys_only_msgs = Vec.new<assay.core.Message>()
+    sys_only_msgs.push(assay.core.Message { role: "system", content: "Only system." })
+    let sys_only = assay.core.LmRequest {
+        provider: "anthropic",
+        model: "claude",
+        messages: sys_only_msgs,
+        temperature: 0.0,
+        max_tokens: 0,
+        seed: .None,
+    }
+    let only_sys: u64 = try { let _ = encode_request_body("anthropic", sys_only)?; 0 } catch { err => lm_error_tag(err) }
+    assert only_sys == 4
+}
+
+test "response bodies parse for all providers" {
+    let openai = parse_response_body("openai", r#"{"choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":12,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2}}}"#)?
+    assert openai.text == "hello"
+    assert openai.usage.prompt_tokens == 12
+    assert openai.usage.completion_tokens == 3
+    assert openai.usage.cached_tokens == 2
+
+    let anthropic = parse_response_body("anthropic", r#"{"content":[{"type":"text","text":"hi"},{"type":"text","text":"!"}],"usage":{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":6}}"#)?
+    assert anthropic.text == "hi!"
+    assert anthropic.usage.prompt_tokens == 16
+    assert anthropic.usage.completion_tokens == 4
+    assert anthropic.usage.cached_tokens == 6
+
+    let gemini = parse_response_body("gemini", r#"{"candidates":[{"content":{"parts":[{"text":"bonjour"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":2,"cachedContentTokenCount":1}}"#)?
+    assert gemini.text == "bonjour"
+    assert gemini.usage.prompt_tokens == 8
+    assert gemini.usage.completion_tokens == 2
+    assert gemini.usage.cached_tokens == 1
+
+    let err_msg = try { let _ = parse_response_body("openai", r#"{"error":{"message":"bad key"}}"#)?; "" } catch { err => lm_error_text(err) }
+    assert err_msg.contains("bad key")
+    let invalid = try { let _ = parse_response_body("anthropic", "not json")?; "" } catch { err => lm_error_text(err) }
+    assert invalid.contains("JSON")
+    assert parse_error_message("anthropic", r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#) == "invalid x-api-key"
+    assert parse_error_message("gemini", r#"{"error":{"code":429,"message":"quota exceeded"}}"#) == "quota exceeded"
+    assert parse_error_message("openai", "plain failure") == "plain failure"
+}
+
+test "cache keys and sha256 are deterministic and sensitive" {
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let req = test_request()
+    let k1 = cache_key("OpenAI", "https://x.test/v1/", req.clone())
+    let k2 = cache_key("openai", "https://x.test/v1", req.clone())
+    assert k1 == k2
+    assert k1.len() == 64
+    let mut_req = assay.core.LmRequest {
+        provider: req.provider.clone(),
+        model: req.model.clone(),
+        messages: req.messages.clone(),
+        temperature: 0.9,
+        max_tokens: req.max_tokens,
+        seed: req.seed,
+    }
+    assert cache_key("openai", "https://x.test/v1", mut_req) != k1
+    let mut_seed = assay.core.LmRequest {
+        provider: req.provider.clone(),
+        model: req.model.clone(),
+        messages: req.messages.clone(),
+        temperature: req.temperature,
+        max_tokens: req.max_tokens,
+        seed: .Some(8),
+    }
+    assert cache_key("openai", "https://x.test/v1", mut_seed) != k1
+    let mut_msgs = req.messages.clone()
+    mut_msgs.push(assay.core.Message { role: "user", content: "More." })
+    let mut_messages = assay.core.LmRequest {
+        provider: req.provider.clone(),
+        model: req.model.clone(),
+        messages: mut_msgs,
+        temperature: req.temperature,
+        max_tokens: req.max_tokens,
+        seed: req.seed,
+    }
+    assert cache_key("openai", "https://x.test/v1", mut_messages) != k1
+}
+
+test "backoff, retry-after, and pricing are deterministic" {
+    let cfg = BackoffConfig { max_retries: 3, base_ms: 100, max_ms: 1000, jitter_ms: 0, jitter_seed: 0 }
+    assert backoff_delay_ms(cfg, 0, 0) == 100
+    assert backoff_delay_ms(cfg, 1, 0) == 200
+    assert backoff_delay_ms(cfg, 2, 0) == 400
+    assert backoff_delay_ms(cfg, 3, 0) == 800
+    assert backoff_delay_ms(cfg, 6, 0) == 1000
+    let jittered = BackoffConfig { max_retries: 3, base_ms: 100, max_ms: 1000, jitter_ms: 50, jitter_seed: 42 }
+    let a = backoff_delay_ms(jittered, 1, 42)
+    let b = backoff_delay_ms(jittered, 1, 42)
+    assert a == b
+    assert a >= 200 && a <= 250
+    let c = backoff_delay_ms(jittered, 1, 43)
+    assert c >= 200 && c <= 250
+
+    assert parse_retry_after_ms("2") == .Some(2000)
+    assert parse_retry_after_ms(" 0 ") == .Some(0)
+    assert parse_retry_after_ms("-1") == .None
+    assert parse_retry_after_ms("soon") == .None
+    assert parse_retry_after_ms("") == .None
+    assert parse_retry_after_ms("999999") == .Some(86_400_000)
+
+    let pricing = Vec.new<PricingEntry>()
+    pricing.push(PricingEntry { model: "m", prompt_per_mtok: 2.0, completion_per_mtok: 4.0, cached_per_mtok: 0.5 })
+    let usage = assay.core.Usage { prompt_tokens: 1000, completion_tokens: 500, cached_tokens: 200, latency_ms: 0.0, cost_usd: 0.0 }
+    let cost = estimate_cost(pricing.clone(), "m", usage)
+    assert near(cost, 0.0037)
+    assert estimate_cost(pricing, "unknown-model", usage) == 0.0
+    assert lookup_price(default_pricing(), "claude-sonnet-4-20250514").is_some()
+    assert lookup_price(default_pricing(), "no-such-model").is_none()
+}
+
+test "token bucket rate limiter enforces rpm and tpm" {
+    let l0 = new_rate_limiter(2, 100)
+    let (l1, d1) = reserve_rate(l0, 0, 40)
+    assert d1.allowed
+    let (l2, d2) = reserve_rate(l1, 0, 40)
+    assert d2.allowed
+    let (l3, d3) = reserve_rate(l2, 0, 40)
+    assert !d3.allowed
+    assert d3.wait_ms > 0 && d3.wait_ms <= 60_000
+    let (_, d4) = reserve_rate(l3, d3.wait_ms, 40)
+    assert d4.allowed
+    let t0 = new_rate_limiter(0, 100)
+    let (t1, td1) = reserve_rate(t0, 0, 80)
+    assert td1.allowed
+    let (t2, td2) = reserve_rate(t1, 0, 80)
+    assert !td2.allowed
+    assert td2.wait_ms >= 36_000 && td2.wait_ms <= 37_000
+    let (_, td3) = reserve_rate(t2, td2.wait_ms, 80)
+    assert td3.allowed
+    let off0 = new_rate_limiter(0, 0)
+    let (_, od) = reserve_rate(off0, 0, 1_000_000)
+    assert od.allowed && od.wait_ms == 0
+    assert estimate_request_tokens(test_request()) > 32
+}
+
+test "sqlite cache stores and clears responses" {
+    provide { std.sys.MemFs } {
+        let path = "/assay/cache.db"
+        let req = test_request()
+        let key = cache_key("openai", "https://x.test/v1", req)
+        assert cache_get(path.clone(), key.clone())? is .None
+        let resp = assay.core.LmResponse {
+            text: "cached!",
+            usage: assay.core.Usage { prompt_tokens: 5, completion_tokens: 2, cached_tokens: 1, latency_ms: 1.5, cost_usd: 0.25 },
+        }
+        cache_put(path.clone(), key.clone(), resp, 1234)?
+        assert cache_count(path.clone())? == 1
+        let got = match cache_get(path.clone(), key.clone())? {
+            .Some(r) => r,
+            .None => { assert false; resp.clone() },
+        }
+        assert got.text == "cached!"
+        assert got.usage.prompt_tokens == 5
+        assert near(got.usage.cost_usd, 0.25)
+        let resp2 = assay.core.LmResponse {
+            text: "updated",
+            usage: assay.core.Usage { prompt_tokens: 1, completion_tokens: 0, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+        cache_put(path.clone(), key.clone(), resp2, 2345)?
+        assert cache_count(path.clone())? == 1
+        assert (match cache_get(path.clone(), key.clone())? { .Some(r) => r.text, .None => "" }) == "updated"
+        assert cache_clear(path.clone())? == 1
+        assert cache_count(path)? == 0
+    }
+}
+
+test "sqlite run store round-trips runs, trials, and pareto entries" {
+    provide { std.sys.MemFs } {
+        let path = "/assay/runs.db"
+        let run = RunRecord {
+            run_id: "run-1",
+            program: "ticket-router",
+            optimizer: "mipro",
+            baseline_score: 0.4,
+            best_score: 0.75,
+            payload: "{\"seed\":1}",
+            created_ms: 100,
+            updated_ms: 200,
+        }
+        save_run(path.clone(), run.clone())?
+        let loaded = match load_run(path.clone(), "run-1")? {
+            .Some(r) => r,
+            .None => { assert false; run.clone() },
+        }
+        assert loaded.program == "ticket-router"
+        assert loaded.optimizer == "mipro"
+        assert near(loaded.best_score, 0.75)
+        assert loaded.created_ms == 100 && loaded.updated_ms == 200
+        assert load_run(path.clone(), "missing")? is .None
+        let updated = RunRecord {
+            run_id: "run-1",
+            program: run.program.clone(),
+            optimizer: run.optimizer.clone(),
+            baseline_score: run.baseline_score,
+            best_score: 0.8,
+            payload: run.payload.clone(),
+            created_ms: run.created_ms,
+            updated_ms: 300,
+        }
+        save_run(path.clone(), updated)?
+        save_run(path.clone(), RunRecord {
+            run_id: "run-2",
+            program: "json-extractor",
+            optimizer: "gepa",
+            baseline_score: 0.1,
+            best_score: 0.2,
+            payload: "{}",
+            created_ms: 50,
+            updated_ms: 150,
+        })?
+        let all = list_runs(path.clone())?
+        assert all.len() == 2
+        assert all[0].run_id == "run-1"
+
+        save_trial(path.clone(), TrialRecord { run_id: "run-1", trial_index: 1, score: 0.5, payload: "b" })?
+        save_trial(path.clone(), TrialRecord { run_id: "run-1", trial_index: 0, score: 0.25, payload: "a" })?
+        save_trial(path.clone(), TrialRecord { run_id: "run-1", trial_index: 0, score: 0.3, payload: "a2" })?
+        let trials = load_trials(path.clone(), "run-1")?
+        assert trials.len() == 2
+        assert trials[0].trial_index == 0 && near(trials[0].score, 0.3) && trials[0].payload == "a2"
+        assert trials[1].trial_index == 1 && trials[1].payload == "b"
+
+        let entries = Vec.new<ParetoRecord>()
+        entries.push(ParetoRecord { run_id: "run-1", example_id: "e2", score: 0.9, payload: "p2" })
+        entries.push(ParetoRecord { run_id: "run-1", example_id: "e1", score: 0.4, payload: "p1" })
+        replace_pareto_entries(path.clone(), "run-1", entries)?
+        let pareto = load_pareto_entries(path.clone(), "run-1")?
+        assert pareto.len() == 2
+        assert pareto[0].example_id == "e1"
+        assert pareto[1].example_id == "e2"
+        assert near(pareto[1].score, 0.9)
+        save_pareto_entry(path, ParetoRecord { run_id: "run-1", example_id: "e1", score: 0.6, payload: "p1b" })?
+        let pareto2 = load_pareto_entries(path, "run-1")?
+        assert pareto2.len() == 2 && near(pareto2[0].score, 0.6)
+    }
+}
+
+test "live layer sends a request, caches the response, and records cost" {
+    let stub = http.ClientStubConfig.empty()
+    let cfg = LiveLmConfig {
+        provider: "openai",
+        model: "",
+        base_url: "https://api.openai.test/v1",
+        api_key: "sk-test",
+        temperature: 0.0,
+        max_tokens: 64,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        backoff: BackoffConfig { max_retries: 0, base_ms: 1, max_ms: 1, jitter_ms: 0, jitter_seed: 0 },
+        cache_db: "/assay/lm-cache.db",
+        pricing: [PricingEntry { model: "gpt-test", prompt_per_mtok: 1.0, completion_per_mtok: 2.0, cached_per_mtok: 0.5 }],
+        timeout_ms: 5_000,
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub), LmClient.Live(cfg) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"hello from stub"}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":0}}}"#)
+        let req = test_request()
+        let resp = assay.core.LmClient.complete(req.clone())?
+        assert resp.text == "hello from stub"
+        assert resp.usage.prompt_tokens == 10
+        assert resp.usage.completion_tokens == 4
+        assert near(resp.usage.cost_usd, 0.000018)
+        assert http.ClientStubCtrl.request_count() == 1
+        let recorded = http.ClientStubCtrl.requests()
+        let first = recorded[0].clone()
+        assert first.url == "https://api.openai.test/v1/chat/completions"
+        assert (first.headers.get("authorization") ?? "") == "Bearer sk-test"
+        match first.body.clone() {
+            .Json { data } => {
+                let parsed = std.json.Value.parse(data)?
+                assert test_jstr(parsed.clone(), "model") == "gpt-test"
+                assert test_jget(parsed, "seed").as_u64() == .Some(7)
+            },
+            _ => assert false,
+        }
+        let second = assay.core.LmClient.complete(req)?
+        assert second.text == "hello from stub"
+        assert near(second.usage.cost_usd, 0.000018)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "live layer maps auth failures and retries rate limits" {
+    let cfg = LiveLmConfig {
+        provider: "anthropic",
+        model: "claude-test",
+        base_url: "",
+        api_key: "bad-key",
+        temperature: 0.0,
+        max_tokens: 32,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        backoff: BackoffConfig { max_retries: 2, base_ms: 1, max_ms: 5, jitter_ms: 0, jitter_seed: 0 },
+        cache_db: "",
+        pricing: [],
+        timeout_ms: 5_000,
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), LmClient.Live(cfg) } {
+        http.ClientStubCtrl.on_post("/v1/messages", 401, r#"{"type":"error","error":{"type":"authentication_error","message":"bad key"}}"#)
+        let req = assay.core.LmRequest {
+            provider: "anthropic",
+            model: "claude-test",
+            messages: test_request().messages.clone(),
+            temperature: 0.0,
+            max_tokens: 32,
+            seed: .None,
+        }
+        let auth_message = try { let _ = assay.core.LmClient.complete(req.clone())?; "" } catch { err => lm_error_text(err) }
+        assert auth_message.contains("bad key")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/messages", 429, "slow down")
+        let rate_tag: u64 = try { let _ = assay.core.LmClient.complete(req)?; 0 } catch { err => lm_error_tag(err) }
+        assert rate_tag == 3
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "resolve_api_key reads the environment and helper config copies lm fields" {
+    let env = std.sys.EnvMap.from([("ASSAY_TEST_KEY", "sk-env")])?
+    provide { std.sys.Env.Fixed(env) } {
+        assert resolve_api_key("openai", "ASSAY_TEST_KEY")? == "sk-env"
+        assert resolve_api_key("anthropic", "ASSAY_TEST_KEY")? == "sk-env"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let missing: u64 = try { let _ = resolve_api_key("openai", "ASSAY_MISSING_KEY")?; 0 } catch { err => lm_error_tag(err) }
+        assert missing == 5
+    }
+    let lm = assay.core.LmConfig {
+        provider: "gemini",
+        model: "gemini-2.0-flash",
+        base_url: "",
+        temperature: 0.3,
+        max_concurrency: 4,
+        rpm_limit: 60,
+        tpm_limit: 10000,
+        cache_db: "/tmp/cache.db",
+        api_key_env: "GEMINI_API_KEY",
+    }
+    let cfg = config_from_lm_config(lm)
+    assert cfg.provider == "gemini"
+    assert cfg.model == "gemini-2.0-flash"
+    assert cfg.rpm_limit == 60 && cfg.tpm_limit == 10000
+    assert cfg.cache_db == "/tmp/cache.db"
+    assert cfg.api_key == ""
+    assert cfg.temperature == 0.3 && cfg.max_tokens == 512
+    assert cfg.pricing.len() > 0
+}
+
+test "live layer uses config sampling defaults when request leaves them zero" {
+    let cfg = LiveLmConfig {
+        provider: "openai",
+        model: "gpt-fallback",
+        base_url: "https://api.openai.test/v1",
+        api_key: "sk-test",
+        temperature: 0.65,
+        max_tokens: 77,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        backoff: BackoffConfig { max_retries: 0, base_ms: 1, max_ms: 1, jitter_ms: 0, jitter_seed: 0 },
+        cache_db: "",
+        pricing: [],
+        timeout_ms: 5_000,
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), LmClient.Live(cfg) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#)
+        let msgs = Vec.new<assay.core.Message>()
+        msgs.push(assay.core.Message { role: "user", content: "hi" })
+        let req = assay.core.LmRequest {
+            provider: "openai",
+            model: "",
+            messages: msgs,
+            temperature: 0.0,
+            max_tokens: 0,
+            seed: .None,
+        }
+        let resp = assay.core.LmClient.complete(req)?
+        assert resp.text == "ok"
+        let recorded = http.ClientStubCtrl.requests()
+        let first = recorded[0].clone()
+        match first.body.clone() {
+            .Json { data } => {
+                let parsed = std.json.Value.parse(data)?
+                assert test_jstr(parsed.clone(), "model") == "gpt-fallback"
+                let temp = match test_jget(parsed.clone(), "temperature").as_f64() {
+                    .Some(t) => t,
+                    .None => 0.0,
+                }
+                assert near(temp, 0.65)
+                assert test_jget(parsed, "max_tokens").as_u64() == .Some(77)
+            },
+            _ => assert false,
+        }
+    }
+}

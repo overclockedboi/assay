@@ -1,0 +1,381 @@
+/// Provider-neutral request and response codecs for OpenAI-compatible, Anthropic,
+/// and Gemini HTTP APIs. These functions are pure so tests run offline.
+namespace assay.lm
+
+fn parse_err(message: str) -> assay.core.LmError {
+    assay.core.LmError.Parse { message: message.clone() }
+}
+
+/// Map provider aliases to `openai`, `anthropic`, or `gemini`.
+pub fn canonical_provider(provider: str) -> str fails { assay.core.LmError } {
+    let p = std.text.ascii_lower_str(provider.trim())
+    if p.is_empty() || p == "openai" || p == "openai-compatible" || p == "openai_compatible" || p == "compatible" {
+        "openai"
+    } else if p == "anthropic" {
+        "anthropic"
+    } else if p == "gemini" || p == "google" {
+        "gemini"
+    } else {
+        fail assay.core.LmError.Unsupported { message: "unsupported provider '$provider' (use openai, anthropic, or gemini)" }
+    }
+}
+
+/// Default API base URL for a provider (without a trailing slash).
+pub fn default_base_url(provider: str) -> str fails { assay.core.LmError } {
+    let p = canonical_provider(provider)?
+    if p == "openai" {
+        "https://api.openai.com/v1"
+    } else if p == "anthropic" {
+        "https://api.anthropic.com"
+    } else {
+        "https://generativelanguage.googleapis.com"
+    }
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let out = s.trim().clone()
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == '/' {
+        end -= 1
+    }
+    out[0..end].clone()
+}
+
+/// Build the endpoint URL for a provider, base URL, and model.
+pub fn provider_url(provider: str, base_url: str, model: str) -> str fails { assay.core.LmError } {
+    let p = canonical_provider(provider)?
+    let given = base_url.trim()
+    let base = trim_trailing_slashes(if given.is_empty() { default_base_url(p)? } else { given.clone() })
+    let m = model.trim()
+    if m.is_empty() {
+        fail parse_err("model is required")
+    }
+    if p == "openai" {
+        "$base/chat/completions"
+    } else if p == "anthropic" {
+        if base.ends_with("/v1") {
+            "$base/messages"
+        } else {
+            "$base/v1/messages"
+        }
+    } else if base.ends_with("/v1beta") {
+        "$base/models/$m:generateContent"
+    } else {
+        "$base/v1beta/models/$m:generateContent"
+    }
+}
+
+/// Header name/value pairs for one provider request. The key never goes in the URL.
+pub fn header_pairs(provider: str, api_key: str) -> Vec<(str, str)> fails { assay.core.LmError } {
+    let p = canonical_provider(provider)?
+    let key = api_key.trim().clone()
+    if key.is_empty() {
+        fail assay.core.LmError.Auth { message: "missing API key for provider '$p'" }
+    }
+    if key.contains("\r") || key.contains("\n") || key.contains("\u{0000}") {
+        fail assay.core.LmError.Auth { message: "API key contains invalid control characters" }
+    }
+    let out = Vec.new<(str, str)>()
+    out.push(("Content-Type", "application/json"))
+    out.push(("Accept", "application/json"))
+    if p == "openai" {
+        out.push(("Authorization", "Bearer $key".clone()))
+    } else if p == "anthropic" {
+        out.push(("x-api-key", key.clone()))
+        out.push(("anthropic-version", "2023-06-01"))
+    } else {
+        out.push(("x-goog-api-key", key.clone()))
+    }
+    out
+}
+
+fn jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for item in items {
+        std.buf.push(mut b, item.clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+fn joined_role_text(req: assay.core.LmRequest, role: str) -> str {
+    let out = ""
+    for msg in req.messages.clone() {
+        if msg.role == role {
+            if out.is_empty() {
+                out = msg.content.clone()
+            } else {
+                out = "$out\n\n${msg.content}"
+            }
+        }
+    }
+    out
+}
+
+fn openai_messages(req: assay.core.LmRequest) -> std.json.Value {
+    let arr = Vec.new<std.json.Value>()
+    for msg in req.messages.clone() {
+        let o = std.json.object()
+        o.push("role", jstr(msg.role.clone()))
+        o.push("content", jstr(msg.content.clone()))
+        arr.push(o.finish())
+    }
+    jlist(arr)
+}
+
+fn has_non_system(req: assay.core.LmRequest) -> bool {
+    for msg in req.messages.clone() {
+        if msg.role != "system" {
+            return true
+        }
+    }
+    false
+}
+
+/// Encode a provider-neutral request as the provider's JSON request body.
+pub fn encode_request_body(provider: str, req: assay.core.LmRequest) -> str fails { assay.core.LmError } {
+    let p = canonical_provider(provider)?
+    if req.messages.len() == 0 {
+        fail parse_err("request has no messages")
+    }
+    if req.model.trim().is_empty() {
+        fail parse_err("request model is empty")
+    }
+    let root = std.json.object()
+    root.push("model", jstr(req.model.trim().clone()))
+    if p == "openai" {
+        root.push("messages", openai_messages(req.clone()))
+        root.push("temperature", std.json.Value.from_f64(req.temperature))
+        if req.max_tokens > 0 {
+            root.push("max_tokens", std.json.Value.from_u64(req.max_tokens))
+        }
+        match req.seed {
+            .Some(s) => root.push("seed", std.json.Value.from_u64(s)),
+            .None => {},
+        }
+    } else if p == "anthropic" {
+        let system = joined_role_text(req.clone(), "system")
+        if !system.is_empty() {
+            root.push("system", jstr(system))
+        }
+        let max_tokens = if req.max_tokens == 0 { 1024 } else { req.max_tokens }
+        root.push("max_tokens", std.json.Value.from_u64(max_tokens))
+        root.push("temperature", std.json.Value.from_f64(req.temperature))
+        if !has_non_system(req.clone()) {
+            fail parse_err("Anthropic requests need at least one user or assistant message")
+        }
+        let arr = Vec.new<std.json.Value>()
+        for msg in req.messages.clone() {
+            if msg.role == "system" {
+                continue
+            }
+            let role = if msg.role == "assistant" { "assistant" } else { "user" }
+            let o = std.json.object()
+            o.push("role", jstr(role.clone()))
+            o.push("content", jstr(msg.content.clone()))
+            arr.push(o.finish())
+        }
+        root.push("messages", jlist(arr))
+    } else {
+        let system = joined_role_text(req.clone(), "system")
+        if !system.is_empty() {
+            let sys = std.json.object()
+            let sys_parts = Vec.new<std.json.Value>()
+            let sys_part = std.json.object()
+            sys_part.push("text", jstr(system))
+            sys_parts.push(sys_part.finish())
+            sys.push("parts", jlist(sys_parts))
+            root.push("systemInstruction", sys.finish())
+        }
+        if !has_non_system(req.clone()) {
+            fail parse_err("Gemini requests need at least one user or assistant message")
+        }
+        let contents = Vec.new<std.json.Value>()
+        for msg in req.messages.clone() {
+            if msg.role == "system" {
+                continue
+            }
+            let role = if msg.role == "assistant" { "model" } else { "user" }
+            let part = std.json.object()
+            part.push("text", jstr(msg.content.clone()))
+            let parts = Vec.new<std.json.Value>()
+            parts.push(part.finish())
+            let content = std.json.object()
+            content.push("role", jstr(role.clone()))
+            content.push("parts", jlist(parts))
+            contents.push(content.finish())
+        }
+        root.push("contents", jlist(contents))
+        let gen = std.json.object()
+        gen.push("temperature", std.json.Value.from_f64(req.temperature))
+        if req.max_tokens > 0 {
+            gen.push("maxOutputTokens", std.json.Value.from_u64(req.max_tokens))
+        }
+        match req.seed {
+            .Some(s) => gen.push("seed", std.json.Value.from_u64(s)),
+            .None => {},
+        }
+        root.push("generationConfig", gen.finish())
+    }
+    root.finish().encode()
+}
+
+fn root_of(body: str) -> std.json.Value fails { assay.core.LmError } {
+    try { std.json.Value.parse(body)? } catch {
+        std.json.Bad { at } => fail assay.core.LmError.Parse { message: "response is not valid JSON at byte $at" },
+    }
+}
+
+fn error_message_of(root: std.json.Value) -> Option<str> {
+    let err = match root.get_view("error") { .Some(v) => v, .None => return Option.None }
+    if err.is_str() {
+        return .Some(err.as_str() ?? "")
+    }
+    match err.get_view("message") {
+        .Some(msg) => if msg.is_str() {
+            .Some(msg.as_str() ?? "")
+        } else {
+            .Some(msg.to_owned().encode())
+        },
+        .None => Option.None,
+    }
+}
+
+fn missing(path: str) -> assay.core.LmError {
+    assay.core.LmError.Parse { message: "missing $path in provider response" }
+}
+
+fn opt_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+/// Parse a successful provider response body into text and usage.
+pub fn parse_response_body(provider: str, body: str) -> assay.core.LmResponse fails { assay.core.LmError } {
+    let p = canonical_provider(provider)?
+    let root = root_of(body.clone())?
+    if !root.is_object() {
+        fail parse_err("provider response JSON must be an object")
+    }
+    if p == "openai" {
+        let choices = match root.get_view("choices") {
+            .Some(v) => v.to_owned(),
+            .None => match error_message_of(root.clone()) {
+                .Some(message) => fail parse_err("provider error: $message"),
+                .None => fail missing("choices"),
+            },
+        }
+        let first = match choices.at_view(0) { .Some(v) => v, .None => fail missing("choices[0]") }
+        let message = match first.get_view("message") { .Some(v) => v, .None => fail missing("choices[0].message") }
+        let text = match message.get_view("content") {
+            .Some(c) => match c.as_str() {
+                .Some(s) => s,
+                .None => fail missing("choices[0].message.content"),
+            },
+            .None => fail missing("choices[0].message.content"),
+        }
+        let usage_val = match root.get_view("usage") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        let prompt_tokens = opt_u64(usage_val.clone(), "prompt_tokens")
+        let completion_tokens = opt_u64(usage_val.clone(), "completion_tokens")
+        let cached = match usage_val.get_view("prompt_tokens_details") {
+            .Some(d) => match d.get_view("cached_tokens") {
+                .Some(c) => c.as_u64() ?? 0,
+                .None => 0,
+            },
+            .None => 0,
+        }
+        return assay.core.LmResponse {
+            text: text,
+            usage: assay.core.Usage { prompt_tokens, completion_tokens, cached_tokens: cached, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+    if p == "anthropic" {
+        let content = match root.get_view("content") {
+            .Some(v) => v.to_owned(),
+            .None => match error_message_of(root.clone()) {
+                .Some(message) => fail parse_err("provider error: $message"),
+                .None => fail missing("content"),
+            },
+        }
+        let text = ""
+        let found = false
+        for i in 0..content.len() {
+            let part = match content.at_view(i) { .Some(v) => v, .None => continue }
+            let part_text: Option<str> = match part.get_view("text") {
+                .Some(t) => t.as_str(),
+                .None => Option.None,
+            }
+            match part_text {
+                .Some(t) => {
+                    found = true
+                    if text.is_empty() { text = t } else { text = "$text$t" }
+                },
+                .None => {},
+            }
+        }
+        if !found {
+            fail missing("content[].text")
+        }
+        let usage_val = match root.get_view("usage") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        let input = opt_u64(usage_val.clone(), "input_tokens")
+        let output = opt_u64(usage_val.clone(), "output_tokens")
+        let cached = opt_u64(usage_val.clone(), "cache_read_input_tokens")
+        return assay.core.LmResponse {
+            text: text,
+            usage: assay.core.Usage { prompt_tokens: input + cached, completion_tokens: output, cached_tokens: cached, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+    let candidates = match root.get_view("candidates") {
+        .Some(v) => v.to_owned(),
+        .None => match error_message_of(root.clone()) {
+            .Some(message) => fail parse_err("provider error: $message"),
+            .None => fail missing("candidates"),
+        },
+    }
+    let first = match candidates.at_view(0) { .Some(v) => v, .None => fail missing("candidates[0]") }
+    let content = match first.get_view("content") { .Some(v) => v, .None => fail missing("candidates[0].content") }
+    let parts = match content.get_view("parts") { .Some(v) => v.to_owned(), .None => fail missing("candidates[0].content.parts") }
+    let text = ""
+    let found = false
+    for i in 0..parts.len() {
+        let part = match parts.at_view(i) { .Some(v) => v, .None => continue }
+        let part_text: Option<str> = match part.get_view("text") {
+            .Some(t) => t.as_str(),
+            .None => Option.None,
+        }
+        match part_text {
+            .Some(t) => {
+                found = true
+                if text.is_empty() { text = t } else { text = "$text$t" }
+            },
+            .None => {},
+        }
+    }
+    if !found {
+        fail missing("candidates[0].content.parts[].text")
+    }
+    let usage_val = match root.get_view("usageMetadata") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    let prompt_tokens = opt_u64(usage_val.clone(), "promptTokenCount")
+    let completion_tokens = opt_u64(usage_val.clone(), "candidatesTokenCount")
+    let cached = opt_u64(usage_val.clone(), "cachedContentTokenCount")
+    assay.core.LmResponse {
+        text: text,
+        usage: assay.core.Usage { prompt_tokens, completion_tokens, cached_tokens: cached, latency_ms: 0.0, cost_usd: 0.0 },
+    }
+}
+
+/// Extract a human-readable message from a provider error body.
+pub fn parse_error_message(provider: str, body: str) -> str {
+    let _ = provider
+    let fallback = if body.trim().is_empty() { "empty error response" } else { body.trim().clone() }
+    let root = try { std.json.Value.parse(body.clone())? } catch { std.json.Bad { .. } => return fallback }
+    match error_message_of(root) {
+        .Some(m) => m,
+        .None => fallback,
+    }
+}

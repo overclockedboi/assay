@@ -1,0 +1,343 @@
+/// SQLite-backed LM response cache and optimizer run store using `pkg/bsqlite`
+/// in WAL mode. `runs`, `trials`, and `pareto_entries` hold `--resume` state.
+namespace assay.lm
+
+/// Raised when a cache or run-store operation fails.
+@derive(Eq, Show, std.Json)
+pub struct StoreError {
+    pub message: str
+}
+
+/// One optimizer run marker in the run store.
+@derive(std.Json)
+pub struct RunRecord {
+    pub run_id: str,
+    pub program: str,
+    pub optimizer: str,
+    pub baseline_score: f64,
+    pub best_score: f64,
+    pub payload: str,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// One recorded optimizer trial.
+@derive(std.Json)
+pub struct TrialRecord {
+    pub run_id: str,
+    pub trial_index: u64,
+    pub score: f64,
+    pub payload: str,
+}
+
+/// One per-example Pareto entry for resume.
+@derive(std.Json)
+pub struct ParetoRecord {
+    pub run_id: str,
+    pub example_id: str,
+    pub score: f64,
+    pub payload: str,
+}
+
+fn err_of(context: str, e: bsqlite.Error) -> StoreError {
+    StoreError { message: "$context: ${bsqlite.error_text(e)}" }
+}
+
+fn schema_sql() -> str {
+    "PRAGMA journal_mode=WAL;
+     CREATE TABLE IF NOT EXISTS cache_entries (
+         key TEXT PRIMARY KEY,
+         response TEXT NOT NULL,
+         created_ms INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS runs (
+         run_id TEXT PRIMARY KEY,
+         program TEXT NOT NULL,
+         optimizer TEXT NOT NULL,
+         baseline_score REAL NOT NULL,
+         best_score REAL NOT NULL,
+         payload TEXT NOT NULL,
+         created_ms INTEGER NOT NULL,
+         updated_ms INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS trials (
+         run_id TEXT NOT NULL,
+         trial_index INTEGER NOT NULL,
+         score REAL NOT NULL,
+         payload TEXT NOT NULL,
+         PRIMARY KEY (run_id, trial_index)
+     );
+     CREATE TABLE IF NOT EXISTS pareto_entries (
+         run_id TEXT NOT NULL,
+         example_id TEXT NOT NULL,
+         score REAL NOT NULL,
+         payload TEXT NOT NULL,
+         PRIMARY KEY (run_id, example_id)
+     );"
+}
+
+fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open_rw(path.clone())? } catch { e => fail err_of("open store '$path'", e) }
+    let setup = try { let _ = db.exec(schema_sql())?; "" } catch { e => bsqlite.error_text(e) }
+    if !setup.is_empty() {
+        bsqlite.Database.close(move db)
+        fail StoreError { message: "initialize store '$path': $setup" }
+    }
+    db
+}
+
+fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { StoreError } {
+    match rows.cell(row, col) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => fail StoreError { message: "expected text at row $row column $col" },
+        },
+        .None => fail StoreError { message: "missing cell at row $row column $col" },
+    }
+}
+
+fn cell_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> f64 fails { StoreError } {
+    match rows.cell(row, col) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => f,
+            .None => match v.as_i64() {
+                .Some(n) => n.to_f64(),
+                .None => fail StoreError { message: "expected number at row $row column $col" },
+            },
+        },
+        .None => fail StoreError { message: "missing cell at row $row column $col" },
+    }
+}
+
+fn cell_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> u64 fails { StoreError } {
+    match rows.cell(row, col) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n.to_u64(),
+            .None => fail StoreError { message: "expected integer at row $row column $col" },
+        },
+        .None => fail StoreError { message: "missing cell at row $row column $col" },
+    }
+}
+
+/// Look up a cached response by content address. Returns `.None` on a miss.
+pub fn cache_get(path: str, key: str) -> Option<assay.core.LmResponse> needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let rows = try {
+        db.query_params("SELECT response FROM cache_entries WHERE key = ?", [bsqlite.OwnedVal.text(key.clone())])?
+    } catch { e => fail err_of("read cache", e) }
+    if rows.is_empty() {
+        return Option.None
+    }
+    let text = cell_str(rows, 0, 0)?
+    let resp = try { std.json.decode<assay.core.LmResponse>(text)? } catch {
+        std.json.Bad { .. } => fail StoreError { message: "cache entry '$key' has invalid response JSON" },
+    }
+    Option.Some(resp)
+}
+
+/// Insert or replace one cached response.
+pub fn cache_put(path: str, key: str, response: assay.core.LmResponse, created_ms: u64) needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let encoded = std.json.encode(response)
+    let _ = try {
+        db.exec_params(
+            "INSERT OR REPLACE INTO cache_entries(key, response, created_ms) VALUES (?, ?, ?)",
+            [bsqlite.OwnedVal.text(key.clone()), bsqlite.OwnedVal.text(encoded), bsqlite.OwnedVal.Int(created_ms.to_i64())],
+        )?
+    } catch { e => fail err_of("write cache", e) }
+}
+
+/// Number of cache entries.
+pub fn cache_count(path: str) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let rows = try { db.query("SELECT COUNT(*) FROM cache_entries")? } catch { e => fail err_of("count cache", e) }
+    if rows.is_empty() {
+        return 0
+    }
+    cell_u64(rows, 0, 0)?
+}
+
+/// Delete every cache entry and return how many rows were removed.
+pub fn cache_clear(path: str) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let removed = try { db.exec_params("DELETE FROM cache_entries", [])? } catch { e => fail err_of("clear cache", e) }
+    removed.to_u64()
+}
+
+/// Insert or update a run record.
+pub fn save_run(path: str, record: RunRecord) needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = try {
+        db.exec_params(
+            "INSERT OR REPLACE INTO runs(run_id, program, optimizer, baseline_score, best_score, payload, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(record.run_id.clone()),
+                bsqlite.OwnedVal.text(record.program.clone()),
+                bsqlite.OwnedVal.text(record.optimizer.clone()),
+                bsqlite.OwnedVal.Real(record.baseline_score),
+                bsqlite.OwnedVal.Real(record.best_score),
+                bsqlite.OwnedVal.text(record.payload.clone()),
+                bsqlite.OwnedVal.Int(record.created_ms.to_i64()),
+                bsqlite.OwnedVal.Int(record.updated_ms.to_i64()),
+            ],
+        )?
+    } catch { e => fail err_of("save run", e) }
+}
+
+fn run_from_row(rows: bsqlite.RowSet, row: u64) -> RunRecord fails { StoreError } {
+    RunRecord {
+        run_id: cell_str(rows, row, 0)?,
+        program: cell_str(rows, row, 1)?,
+        optimizer: cell_str(rows, row, 2)?,
+        baseline_score: cell_f64(rows, row, 3)?,
+        best_score: cell_f64(rows, row, 4)?,
+        payload: cell_str(rows, row, 5)?,
+        created_ms: cell_u64(rows, row, 6)?,
+        updated_ms: cell_u64(rows, row, 7)?,
+    }
+}
+
+/// Load one run record by ID, or `.None` when absent.
+pub fn load_run(path: str, run_id: str) -> Option<RunRecord> needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let rows = try {
+        db.query_params(
+            "SELECT run_id, program, optimizer, baseline_score, best_score, payload, created_ms, updated_ms FROM runs WHERE run_id = ?",
+            [bsqlite.OwnedVal.text(run_id.clone())],
+        )?
+    } catch { e => fail err_of("load run", e) }
+    if rows.is_empty() {
+        return Option.None
+    }
+    Option.Some(run_from_row(rows, 0)?)
+}
+
+/// List all runs, newest updated first.
+pub fn list_runs(path: str) -> Vec<RunRecord> needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let rows = try {
+        db.query("SELECT run_id, program, optimizer, baseline_score, best_score, payload, created_ms, updated_ms FROM runs ORDER BY updated_ms DESC, run_id ASC")?
+    } catch { e => fail err_of("list runs", e) }
+    let out = Vec.new<RunRecord>()
+    for i in 0..rows.len() {
+        out.push(run_from_row(rows, i)?)
+    }
+    out
+}
+
+/// Insert or replace one trial record.
+pub fn save_trial(path: str, trial: TrialRecord) needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = try {
+        db.exec_params(
+            "INSERT OR REPLACE INTO trials(run_id, trial_index, score, payload) VALUES (?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(trial.run_id.clone()),
+                bsqlite.OwnedVal.Int(trial.trial_index.to_i64()),
+                bsqlite.OwnedVal.Real(trial.score),
+                bsqlite.OwnedVal.text(trial.payload.clone()),
+            ],
+        )?
+    } catch { e => fail err_of("save trial", e) }
+}
+
+fn trial_from_row(rows: bsqlite.RowSet, row: u64) -> TrialRecord fails { StoreError } {
+    TrialRecord {
+        run_id: cell_str(rows, row, 0)?,
+        trial_index: cell_u64(rows, row, 1)?,
+        score: cell_f64(rows, row, 2)?,
+        payload: cell_str(rows, row, 3)?,
+    }
+}
+
+/// Load trials for one run in trial-index order.
+pub fn load_trials(path: str, run_id: str) -> Vec<TrialRecord> needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let rows = try {
+        db.query_params(
+            "SELECT run_id, trial_index, score, payload FROM trials WHERE run_id = ? ORDER BY trial_index ASC",
+            [bsqlite.OwnedVal.text(run_id.clone())],
+        )?
+    } catch { e => fail err_of("load trials", e) }
+    let out = Vec.new<TrialRecord>()
+    for i in 0..rows.len() {
+        out.push(trial_from_row(rows, i)?)
+    }
+    out
+}
+
+/// Insert or replace one Pareto entry.
+pub fn save_pareto_entry(path: str, entry: ParetoRecord) needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = try {
+        db.exec_params(
+            "INSERT OR REPLACE INTO pareto_entries(run_id, example_id, score, payload) VALUES (?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(entry.run_id.clone()),
+                bsqlite.OwnedVal.text(entry.example_id.clone()),
+                bsqlite.OwnedVal.Real(entry.score),
+                bsqlite.OwnedVal.text(entry.payload.clone()),
+            ],
+        )?
+    } catch { e => fail err_of("save pareto entry", e) }
+}
+
+fn pareto_from_row(rows: bsqlite.RowSet, row: u64) -> ParetoRecord fails { StoreError } {
+    ParetoRecord {
+        run_id: cell_str(rows, row, 0)?,
+        example_id: cell_str(rows, row, 1)?,
+        score: cell_f64(rows, row, 2)?,
+        payload: cell_str(rows, row, 3)?,
+    }
+}
+
+/// Load Pareto entries for one run, ordered by example ID.
+pub fn load_pareto_entries(path: str, run_id: str) -> Vec<ParetoRecord> needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let rows = try {
+        db.query_params(
+            "SELECT run_id, example_id, score, payload FROM pareto_entries WHERE run_id = ? ORDER BY example_id ASC",
+            [bsqlite.OwnedVal.text(run_id.clone())],
+        )?
+    } catch { e => fail err_of("load pareto entries", e) }
+    let out = Vec.new<ParetoRecord>()
+    for i in 0..rows.len() {
+        out.push(pareto_from_row(rows, i)?)
+    }
+    out
+}
+
+/// Replace all Pareto entries for one run.
+pub fn replace_pareto_entries(path: str, run_id: str, entries: Vec<ParetoRecord>) needs { std.sys.Fs } fails { StoreError } {
+    let db = open_db(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let replaced = try {
+        db.transaction(|mut tx: bsqlite.Database| -> u64 {
+            let _ = tx.exec_params("DELETE FROM pareto_entries WHERE run_id = ?", [bsqlite.OwnedVal.text(run_id.clone())])?
+            for entry in entries.clone() {
+                let _ = tx.exec_params(
+                    "INSERT OR REPLACE INTO pareto_entries(run_id, example_id, score, payload) VALUES (?, ?, ?, ?)",
+                    [
+                        bsqlite.OwnedVal.text(entry.run_id.clone()),
+                        bsqlite.OwnedVal.text(entry.example_id.clone()),
+                        bsqlite.OwnedVal.Real(entry.score),
+                        bsqlite.OwnedVal.text(entry.payload.clone()),
+                    ],
+                )?
+            }
+            entries.len()
+        })?
+    } catch { e => fail err_of("replace pareto entries", e) }
+    let _ = replaced
+}

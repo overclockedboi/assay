@@ -1,0 +1,482 @@
+/// Built-in scoring metrics for evaluation and reflective optimization.
+/// Pure metrics run without effects. `llm_judge` uses `assay.core.LmClient`;
+/// `exec_metric` runs an external command through `std.sys.Process`.
+namespace assay.metrics
+
+/// Raised when a metric configuration or external metric command fails.
+@derive(Eq, Show, std.Json)
+pub struct MetricError {
+    pub message: str
+}
+
+/// Configuration for one metric. `name` selects the metric.
+@derive(std.Json)
+pub struct MetricConfig {
+    pub name: str,
+    pub field: str = ""
+    pub expected_field: str = ""
+    pub ignore_case: bool = false
+    pub normalize_whitespace: bool = false
+    pub strip_punctuation: bool = false
+    pub pattern: str = ""
+    pub rubric: str = ""
+    pub command: str = ""
+    pub threshold: f64 = 0.5
+    pub timeout_ms: u64 = 30_000
+}
+
+fn known_metric(name: str) -> bool {
+    name == "exact_match" || name == "token_f1" || name == "contains" || name == "regex"
+        || name == "json_valid" || name == "json_field_match" || name == "llm_judge" || name == "exec"
+}
+
+fn parse_bool(text: str) -> Option<bool> {
+    if std.text.eq_ignore_ascii_case(text, "true") || text == "1" || std.text.eq_ignore_ascii_case(text, "yes") {
+        .Some(true)
+    } else if std.text.eq_ignore_ascii_case(text, "false") || text == "0" || std.text.eq_ignore_ascii_case(text, "no") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parse `--metric` text such as `exact_match:field=department,ignore_case=true`.
+/// Options are comma-separated `key=value` pairs; keep values free of commas.
+pub fn parse_metric_config(spec: str) -> MetricConfig fails { MetricError } {
+    let text = spec.trim()
+    if text.is_empty() {
+        return MetricConfig { name: "exact_match" }
+    }
+    if !text.contains(":") {
+        let cfg = MetricConfig { name: std.text.ascii_lower_str(text) }
+        if !known_metric(cfg.name) {
+            fail MetricError { message: "unknown metric '${cfg.name}'" }
+        }
+        return cfg
+    }
+    let name = text.find(":") ?? 0
+    let metric = std.text.ascii_lower_str(text[0..name].trim())
+    if !known_metric(metric) {
+        fail MetricError { message: "unknown metric '$metric'" }
+    }
+    let cfg = MetricConfig { name: metric }
+    let rest = text[(name + 1)..].trim()
+    if !rest.is_empty() {
+        for part in rest.split(",") {
+            let p = part.trim()
+            if p.is_empty() {
+                continue
+            }
+            let eq = try { p.find("=")? } catch { std.NotFound { .. } => fail MetricError { message: "metric option '$p' needs key=value" } }
+            let key = std.text.ascii_lower_str(p[0..eq].trim())
+            let val = p[(eq + 1)..].trim()
+            if key == "field" {
+                cfg.field = val.clone()
+            } else if key == "expected_field" || key == "expected" {
+                cfg.expected_field = val.clone()
+            } else if key == "pattern" {
+                cfg.pattern = val.clone()
+            } else if key == "rubric" {
+                cfg.rubric = val.clone()
+            } else if key == "command" {
+                cfg.command = val.clone()
+            } else if key == "ignore_case" {
+                cfg.ignore_case = parse_bool(val) ?? fail MetricError { message: "ignore_case expects true or false" }
+            } else if key == "normalize_whitespace" {
+                cfg.normalize_whitespace = parse_bool(val) ?? fail MetricError { message: "normalize_whitespace expects true or false" }
+            } else if key == "strip_punctuation" {
+                cfg.strip_punctuation = parse_bool(val) ?? fail MetricError { message: "strip_punctuation expects true or false" }
+            } else if key == "threshold" {
+                cfg.threshold = try { std.num.parse_f64(val)? } catch { std.Malformed { .. } => fail MetricError { message: "threshold expects a number" } }
+            } else if key == "timeout_ms" {
+                let n = try { std.num.parse_i64(val)? } catch {
+                    std.Malformed { .. } => fail MetricError { message: "timeout_ms expects a positive integer" },
+                    std.Overflow { .. } => fail MetricError { message: "timeout_ms is too large" },
+                }
+                if n <= 0 {
+                    fail MetricError { message: "timeout_ms expects a positive integer" }
+                }
+                cfg.timeout_ms = n.to_u64()
+            } else {
+                fail MetricError { message: "unknown metric option '$key'" }
+            }
+        }
+    }
+    cfg
+}
+
+fn normalize_ws(text: str) -> str {
+    let clean = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let out = ""
+    for part in clean.split(" ") {
+        if !part.is_empty() {
+            if out.is_empty() {
+                out = part.clone()
+            } else {
+                out = "$out $part"
+            }
+        }
+    }
+    out
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
+}
+
+fn strip_punct(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if is_word_byte(c) || c == ' ' {
+            b.push_byte(c)
+        } else {
+            b.push_byte(' ')
+        }
+    }
+    let s = try { b.to_str()? } catch { std.Malformed { .. } => text.clone() }
+    s
+}
+
+/// Normalize text according to the config's comparison options.
+pub fn normalize_text(cfg: MetricConfig, text: str) -> str {
+    let t = if cfg.strip_punctuation { strip_punct(text.clone()) } else { text.clone() }
+    let s = if cfg.normalize_whitespace { normalize_ws(t) } else { t.trim().clone() }
+    if cfg.ignore_case { std.text.ascii_lower_str(s) } else { s }
+}
+
+fn first_key(m: Map<str, std.json.Value>) -> str {
+    let keys = m.keys_view()
+    if keys.len() == 0 { "" } else { keys[0].clone() }
+}
+
+fn map_value(m: Map<str, std.json.Value>, key: str) -> std.json.Value {
+    match m.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// Select the prediction text to score.
+pub fn prediction_text(cfg: MetricConfig, prediction: Map<str, std.json.Value>) -> str {
+    let key = if cfg.field.is_empty() { first_key(prediction.clone()) } else { cfg.field.clone() }
+    let v = map_value(prediction, key)
+    if v.is_null() { "" } else { assay.core.value_to_text(v) }
+}
+
+/// Select the expected text to compare against.
+pub fn expected_text(cfg: MetricConfig, example: assay.core.Example) -> str {
+    let key = if !cfg.expected_field.is_empty() {
+        cfg.expected_field.clone()
+    } else if !cfg.field.is_empty() {
+        cfg.field.clone()
+    } else {
+        first_key(example.expected.clone())
+    }
+    let v = map_value(example.expected.clone(), key)
+    if v.is_null() { "" } else { assay.core.value_to_text(v) }
+}
+
+fn result(score: f64, threshold: f64, feedback: str) -> assay.core.MetricResult {
+    let s = std.num.clamp(score, 0.0, 1.0)
+    assay.core.MetricResult {
+        score: s,
+        passed: s >= threshold,
+        feedback: .Some(feedback.clone()),
+    }
+}
+
+fn tokens(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in text.split(" ") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+fn score_token_f1(cfg: MetricConfig, expected: str, predicted: str) -> assay.core.MetricResult {
+    let exp = tokens(normalize_text(cfg.clone(), expected))
+    let pred = tokens(normalize_text(cfg.clone(), predicted))
+    let counts = Map.new<str, u64>()
+    for tok in exp.clone() {
+        let cur = counts.lookup(tok.clone()) ?? 0
+        counts.insert(tok.clone(), cur + 1)
+    }
+    let overlap: u64 = 0
+    for tok in pred.clone() {
+        let remaining = counts.lookup(tok.clone()) ?? 0
+        if remaining > 0 {
+            overlap += 1
+            counts.insert(tok.clone(), remaining - 1)
+        }
+    }
+    let prec = if pred.len() == 0 { 0.0 } else { overlap.to_f64() / pred.len().to_f64() }
+    let rec = if exp.len() == 0 { 0.0 } else { overlap.to_f64() / exp.len().to_f64() }
+    let score = if pred.len() == 0 && exp.len() == 0 {
+        1.0
+    } else if prec + rec == 0.0 {
+        0.0
+    } else {
+        2.0 * prec * rec / (prec + rec)
+    }
+    result(score, cfg.threshold, "token_f1=$score (overlap=$overlap, expected=${exp.len()}, predicted=${pred.len()})")
+}
+
+fn expected_json_map(cfg: MetricConfig, example: assay.core.Example) -> Map<str, std.json.Value> fails { MetricError } {
+    if cfg.expected_field.is_empty() {
+        return example.expected.clone()
+    }
+    let raw = match example.expected.get_view(cfg.expected_field) {
+        .Some(v) => v.to_owned(),
+        .None => fail MetricError { message: "example has no expected field '${cfg.expected_field}'" },
+    }
+    let value = if raw.is_object() {
+        raw
+    } else {
+        match raw.as_str() {
+            .Some(text) => {
+                let parsed = try { std.json.Value.parse(text.trim())? } catch {
+                    std.json.Bad { .. } => fail MetricError { message: "expected field '${cfg.expected_field}' is not valid JSON" },
+                }
+                if !parsed.is_object() {
+                    fail MetricError { message: "expected field '${cfg.expected_field}' must be a JSON object" }
+                }
+                parsed
+            },
+            .None => fail MetricError { message: "expected field '${cfg.expected_field}' must be a JSON object or JSON string" },
+        }
+    }
+    let encoded = value.encode()
+    try { std.json.decode<Map<str, std.json.Value>>(encoded)? } catch {
+        std.json.Bad { .. } => fail MetricError { message: "expected field '${cfg.expected_field}' must be a JSON object" },
+    }
+}
+
+fn score_json_field_match(cfg: MetricConfig, expected: Map<str, std.json.Value>, predicted: str) -> assay.core.MetricResult {
+    let v = try { std.json.Value.parse(predicted.trim())? } catch { std.json.Bad { .. } => return result(0.0, cfg.threshold, "prediction is not valid JSON") }
+    if !v.is_object() {
+        return result(0.0, cfg.threshold, "prediction JSON must be an object")
+    }
+    let total = expected.len()
+    if total == 0 {
+        return result(1.0, cfg.threshold, "no expected fields to compare")
+    }
+    let matched: u64 = 0
+    let report = ""
+    for k in expected.keys_view() {
+        let want_raw = assay.core.value_to_text(map_value(expected.clone(), k.clone()))
+        let got_raw = match v.get_view(k) {
+            .Some(x) => match x.as_str() {
+                .Some(s) => s.clone(),
+                .None => x.to_owned().encode(),
+            },
+            .None => "<missing>",
+        }
+        let want = normalize_text(cfg.clone(), want_raw.clone())
+        let got = normalize_text(cfg.clone(), got_raw.clone())
+        if want == got {
+            matched += 1
+        } else {
+            let line = "$k: expected '$want_raw', got '$got_raw'"
+            if report.is_empty() { report = line } else { report = "$report; $line" }
+        }
+    }
+    let score = matched.to_f64() / total.to_f64()
+    if report.is_empty() {
+        result(score, cfg.threshold, "all $total JSON fields matched")
+    } else {
+        result(score, cfg.threshold, "$matched/$total JSON fields matched; mismatches: $report")
+    }
+}
+
+/// Evaluate a pure metric (`exact_match`, `token_f1`, `contains`, `regex`, `json_valid`,
+/// `json_field_match`). Use `eval_llm_judge` or `eval_exec_metric` for effectful metrics.
+pub fn eval_metric(
+    cfg: MetricConfig,
+    example: assay.core.Example,
+    prediction: Map<str, std.json.Value>,
+) -> assay.core.MetricResult fails { MetricError } {
+    let pred = prediction_text(cfg.clone(), prediction.clone())
+    if cfg.name == "json_valid" {
+        let clean = strip_code_fences(pred)
+        let parsed = try { std.json.Value.parse(clean)? } catch { std.json.Bad { .. } => return result(0.0, cfg.threshold, "prediction is not valid JSON") }
+        let _ = parsed
+        return result(1.0, cfg.threshold, "prediction is valid JSON")
+    }
+    if cfg.name == "json_field_match" {
+        return score_json_field_match(cfg.clone(), expected_json_map(cfg.clone(), example)?, strip_code_fences(pred))
+    }
+    if cfg.name == "llm_judge" || cfg.name == "exec" {
+        fail MetricError { message: "metric '${cfg.name}' needs an effectful evaluator" }
+    }
+    let want = expected_text(cfg.clone(), example.clone())
+    if cfg.name == "regex" {
+        let pattern = if cfg.pattern.is_empty() { want.clone() } else { cfg.pattern.clone() }
+        let m = try { regex.Matcher.compile(pattern.clone(), regex.CompileOptions {})? } catch {
+            regex.Refused { .. } => fail MetricError { message: "invalid regex pattern '$pattern'" },
+        }
+        let hit = regex.is_match(m, pred.clone())
+        return if hit {
+            result(1.0, cfg.threshold, "pattern '$pattern' matched")
+        } else {
+            result(0.0, cfg.threshold, "pattern '$pattern' did not match prediction '$pred'")
+        }
+    }
+    let got = normalize_text(cfg.clone(), pred.clone())
+    let exp = normalize_text(cfg.clone(), want.clone())
+    if cfg.name == "exact_match" {
+        return if got == exp {
+            result(1.0, cfg.threshold, "exact match")
+        } else {
+            result(0.0, cfg.threshold, "expected '$exp', got '$got'")
+        }
+    }
+    if cfg.name == "token_f1" {
+        return score_token_f1(cfg.clone(), want, pred)
+    }
+    if cfg.name == "contains" {
+        let hit = !exp.is_empty() && got.contains(exp.clone())
+        return if hit {
+            result(1.0, cfg.threshold, "prediction contains expected text")
+        } else {
+            result(0.0, cfg.threshold, "expected prediction to contain '$exp', got '$got'")
+        }
+    }
+    fail MetricError { message: "unknown metric '${cfg.name}'" }
+}
+
+fn strip_code_fences(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("```") {
+        let out = ""
+        let skipped = false
+        for line in t.lines() {
+            if !skipped {
+                skipped = true
+                continue
+            }
+            let l = line.trim()
+            if l.starts_with("```") {
+                continue
+            }
+            if out.is_empty() { out = l.clone() } else { out = "$out\n$l" }
+        }
+        return out.trim().clone()
+    }
+    t.clone()
+}
+
+fn json_object_get(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// Score with a judge model. The judge is asked for `{"score": 0.0..1.0, "feedback": "..."}`.
+pub fn eval_llm_judge(
+    cfg: MetricConfig,
+    example: assay.core.Example,
+    prediction: Map<str, std.json.Value>,
+    judge: assay.core.LmConfig,
+) -> assay.core.MetricResult needs { assay.core.LmClient } fails { assay.core.LmError } {
+    let rubric = if cfg.rubric.is_empty() { "Score how well the prediction satisfies the expected output." } else { cfg.rubric.clone() }
+    let expected = expected_text(cfg.clone(), example.clone())
+    let predicted = prediction_text(cfg.clone(), prediction)
+    let msgs = Vec.new<assay.core.Message>()
+    msgs.push(assay.core.Message {
+        role: "system",
+        content: "You are a strict evaluator. Reply with ONLY a JSON object: {\"score\": <number from 0.0 to 1.0>, \"feedback\": \"<short critique>\"}.",
+    })
+    msgs.push(assay.core.Message {
+        role: "user",
+        content: "Rubric: $rubric\n\nExpected:\n$expected\n\nPrediction:\n$predicted\n\nReturn the JSON score and feedback.",
+    })
+    let req = assay.core.LmRequest {
+        provider: judge.provider.clone(),
+        model: judge.model.clone(),
+        messages: msgs,
+        temperature: 0.0,
+        max_tokens: 512,
+        seed: Option.None,
+    }
+    let resp = assay.core.LmClient.complete(req)?
+    let clean = strip_code_fences(resp.text.clone())
+    let start = try { clean.find("{")? } catch { std.NotFound { .. } => return result(0.0, cfg.threshold, "judge did not return JSON: ${resp.text}") }
+    let end = try { clean.rfind("}")? } catch { std.NotFound { .. } => return result(0.0, cfg.threshold, "judge did not return JSON: ${resp.text}") } + 1
+    let parsed = try { std.json.Value.parse(clean[start..end])? } catch { std.json.Bad { .. } => return result(0.0, cfg.threshold, "judge returned invalid JSON: ${resp.text}") }
+    let score = match json_object_get(parsed.clone(), "score").as_f64() {
+        .Some(s) => s,
+        .None => 0.0,
+    }
+    let feedback = match json_object_get(parsed, "feedback").as_str() {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    result(score, cfg.threshold, feedback)
+}
+
+/// Run an external command as a metric. The command gets `{example, prediction, trace}` JSON
+/// on stdin and must write `{"score": 0.0..1.0, "feedback": "..."}` JSON on stdout.
+pub fn eval_exec_metric(
+    cfg: MetricConfig,
+    example: assay.core.Example,
+    prediction: Map<str, std.json.Value>,
+    trace_json: str,
+) -> assay.core.MetricResult needs { std.sys.Process } fails { MetricError } {
+    if cfg.command.trim().is_empty() {
+        fail MetricError { message: "exec metric needs a command" }
+    }
+    let root = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    let example_val = std.json.Value.parse(std.json.encode(example)) ?? std.json.Value.Null
+    let prediction_val = std.json.Value.parse(std.json.encode(prediction)) ?? std.json.Value.Null
+    root.push("example", example_val)
+    root.push("prediction", prediction_val)
+    let trace_val = try { std.json.Value.parse(trace_json)? } catch { std.json.Bad { .. } => std.json.Value.Str { value: trace_json.clone() } }
+    root.push("trace", trace_val)
+    let payload = root.finish().encode()
+    let cmd = std.sys.argv_command(["sh", "-c", cfg.command.clone()])
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => fail MetricError { message: "could not start exec metric command" } }
+    let wrote = try { child.write_all(std.bytes.of_str(payload))?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        std.sys.IoChild.abort(move child)
+        fail MetricError { message: "could not write to exec metric stdin" }
+    }
+    child.close_stdin()
+    let limit_ms: u64 = if cfg.timeout_ms == 0 { 30_000 } else if cfg.timeout_ms > 86_400_000 { 86_400_000 } else { cfg.timeout_ms }
+    let finished = try { child.wait_within(limit_ms * 1_000_000)? } catch { std.sys.IoError { .. } => { std.sys.IoChild.abort(move child); fail MetricError { message: "could not wait for exec metric command" } } }
+    match finished {
+        .None => {
+            std.sys.IoChild.abort(move child)
+            fail MetricError { message: "exec metric timed out after $limit_ms ms" }
+        },
+        .Some(_) => {},
+    }
+    let output = try { std.sys.IoChild.close(move child)? } catch { std.sys.IoError { .. } => fail MetricError { message: "could not wait for exec metric command" } }
+    match output.status {
+        .Code { code } => if code != 0 {
+            fail MetricError { message: "exec metric exited with code $code: ${output.stderr.trim()}" }
+        },
+        .Signal { number } => fail MetricError { message: "exec metric was killed by signal $number" },
+        .Unknown => fail MetricError { message: "exec metric ended with an unknown status" },
+    }
+    let text = output.stdout.clone()
+    if text.len() > 4_000_000 {
+        fail MetricError { message: "exec metric output is too large" }
+    }
+    let clean = strip_code_fences(text)
+    let start = try { clean.find("{")? } catch { std.NotFound { .. } => fail MetricError { message: "exec metric must print a JSON object; got '$text'" } }
+    let end = try { clean.rfind("}")? } catch { std.NotFound { .. } => fail MetricError { message: "exec metric must print a JSON object; got '$text'" } } + 1
+    let parsed = try { std.json.Value.parse(clean[start..end])? } catch { std.json.Bad { .. } => fail MetricError { message: "exec metric printed invalid JSON: '$text'" } }
+    let score = match json_object_get(parsed.clone(), "score").as_f64() {
+        .Some(s) => s,
+        .None => fail MetricError { message: "exec metric JSON is missing numeric 'score'" },
+    }
+    let feedback = match json_object_get(parsed, "feedback").as_str() {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    result(score, cfg.threshold, feedback)
+}

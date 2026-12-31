@@ -1,0 +1,183 @@
+namespace assay.metrics
+
+fn make_example(expected_extra: Map<str, std.json.Value>) -> assay.core.Example {
+    let inputs = Map.new<str, std.json.Value>()
+    inputs.insert("question", std.json.Value.Str { value: "What is the capital of France?" })
+    let out = Map.new<str, std.json.Value>()
+    out.insert("answer", std.json.Value.Str { value: "Paris" })
+    for k in expected_extra.keys_view() {
+        match expected_extra.get_view(k) {
+            .Some(v) => out.insert(k.clone(), v.to_owned()),
+            .None => {},
+        }
+    }
+    assay.core.Example { id: "1", inputs: inputs, expected: out, metadata: Map.new<str, str>() }
+}
+
+fn make_prediction(text: str) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("answer", std.json.Value.Str { value: text.clone() })
+    m
+}
+
+test "metric config parser handles names and options" {
+    let a = parse_metric_config("exact_match:field=answer,expected_field=answer,ignore_case=true,normalize_whitespace=true,strip_punctuation=true,threshold=0.9")?
+    assert a.name == "exact_match"
+    assert a.field == "answer"
+    assert a.expected_field == "answer"
+    assert a.ignore_case
+    assert a.normalize_whitespace
+    assert a.strip_punctuation
+    assert a.threshold == 0.9
+    let b = parse_metric_config("token_f1:field=answer")?
+    assert b.name == "token_f1"
+    assert b.field == "answer"
+    let c = parse_metric_config("exact_match")?
+    assert c.name == "exact_match"
+    let bad: u64 = try { parse_metric_config("nope")?; 0 } catch { MetricError { .. } => 1 }
+    assert bad == 1
+    let bad2: u64 = try { parse_metric_config("exact_match:bogus=1")?; 0 } catch { MetricError { .. } => 1 }
+    assert bad2 == 1
+}
+
+test "exact match uses normalization options" {
+    let ex = make_example(Map.new<str, std.json.Value>())
+    let cfg = parse_metric_config("exact_match:field=answer,ignore_case=true,normalize_whitespace=true,strip_punctuation=true")?
+    let ok = eval_metric(cfg.clone(), ex.clone(), make_prediction("  paris!  "))?
+    assert ok.score == 1.0
+    assert ok.passed
+    let bad = eval_metric(cfg, ex, make_prediction("London"))?
+    assert bad.score == 0.0
+    assert !bad.passed
+}
+
+test "token f1 scores partial overlap" {
+    let ex = make_example(Map.new<str, std.json.Value>())
+    let cfg = parse_metric_config("token_f1:field=answer,expected_field=answer,ignore_case=true,strip_punctuation=true")?
+    let ex2 = assay.core.Example {
+        id: "2",
+        inputs: ex.inputs.clone(),
+        expected: {
+            let m = Map.new<str, std.json.Value>()
+            m.insert("answer", std.json.Value.Str { value: "the cat sat" })
+            m
+        },
+        metadata: ex.metadata.clone(),
+    }
+    let r = eval_metric(cfg, ex2, make_prediction("the cat sat down"))?
+    assert r.score > 0.85 && r.score < 0.86
+    assert r.passed
+    let feedback = r.feedback ?? ""
+    assert feedback.contains("overlap=3")
+}
+
+test "contains and regex metrics" {
+    let ex = make_example(Map.new<str, std.json.Value>())
+    let contains = parse_metric_config("contains:field=answer,expected_field=answer,ignore_case=true")?
+    let r1 = eval_metric(contains, ex.clone(), make_prediction("Paris is the capital"))?
+    assert r1.score == 1.0
+    let regex_ok = parse_metric_config("regex:field=answer,pattern=^[0-9]+$")?
+    let r2 = eval_metric(regex_ok.clone(), ex.clone(), make_prediction("12345"))?
+    assert r2.score == 1.0
+    let r3 = eval_metric(regex_ok, ex, make_prediction("abc"))?
+    assert r3.score == 0.0
+}
+
+test "json valid and json field match" {
+    let inputs = Map.new<str, std.json.Value>()
+    inputs.insert("question", std.json.Value.Str { value: "Route this ticket" })
+    let expected = Map.new<str, std.json.Value>()
+    expected.insert("department", std.json.Value.Str { value: "billing" })
+    expected.insert("urgency", std.json.Value.Str { value: "high" })
+    let ex = assay.core.Example { id: "1", inputs: inputs, expected: expected, metadata: Map.new<str, str>() }
+    let valid = parse_metric_config("json_valid:field=answer")?
+    let r1 = eval_metric(valid.clone(), ex.clone(), make_prediction("```json\n{\"a\":1}\n```"))?
+    assert r1.score == 1.0
+    let r2 = eval_metric(valid, ex.clone(), make_prediction("not json"))?
+    assert r2.score == 0.0
+    let match_cfg = parse_metric_config("json_field_match:field=answer,threshold=0.9")?
+    let r3 = eval_metric(match_cfg.clone(), ex.clone(), make_prediction("{\"department\":\"billing\",\"urgency\":\"low\"}"))?
+    assert r3.score == 0.5
+    assert !r3.passed
+    let fb = r3.feedback ?? ""
+    assert fb.contains("urgency")
+    let r4 = eval_metric(match_cfg, ex.clone(), make_prediction("{\"department\":\"billing\",\"urgency\":\"high\"}"))?
+    assert r4.score == 1.0
+    assert r4.passed
+
+    let wrapped = Map.new<str, std.json.Value>()
+    wrapped.insert("answer", std.json.Value.parse("{\"department\":\"billing\",\"urgency\":\"high\"}")?)
+    let wrapped_ex = assay.core.Example { id: "2", inputs: ex.inputs.clone(), expected: wrapped, metadata: ex.metadata.clone() }
+    let wrapped_cfg = parse_metric_config("json_field_match:field=answer,expected_field=answer,ignore_case=true,threshold=0.9")?
+    let r5 = eval_metric(wrapped_cfg, wrapped_ex.clone(), make_prediction("{\"department\":\"Billing\",\"urgency\":\"high\"}"))?
+    assert r5.score == 1.0
+    assert r5.passed
+
+    let string_expected = Map.new<str, std.json.Value>()
+    string_expected.insert("answer", std.json.Value.Str { value: "{\"department\":\"billing\",\"urgency\":\"high\"}" })
+    let string_ex = assay.core.Example { id: "3", inputs: wrapped_ex.inputs, expected: string_expected, metadata: Map.new<str, str>() }
+    let string_cfg = parse_metric_config("json_field_match:field=answer,expected_field=answer,threshold=0.9")?
+    let r6 = eval_metric(string_cfg, string_ex, make_prediction("{\"department\":\"billing\",\"urgency\":\"high\"}"))?
+    assert r6.score == 1.0
+    assert r6.passed
+}
+
+layer LocalJudge: assay.core.LmClient {
+    fn complete(req: assay.core.LmRequest) -> assay.core.LmResponse fails { assay.core.LmError } {
+        let _ = req
+        assay.core.LmResponse {
+            text: "```json\n{\"score\": 0.8, \"feedback\": \"clear and correct\"}\n```",
+            usage: assay.core.Usage { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+}
+
+test "llm judge parses score and feedback" {
+    let ex = make_example(Map.new<str, std.json.Value>())
+    let cfg = parse_metric_config("llm_judge:field=answer,rubric=Be+fair")?
+    let judge = assay.core.LmConfig {
+        provider: "openai",
+        model: "judge-model",
+        base_url: "",
+        temperature: 0.0,
+        max_concurrency: 1,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        cache_db: "",
+        api_key_env: "",
+    }
+    provide { LocalJudge } {
+        let r = eval_llm_judge(cfg, ex, make_prediction("Paris"), judge)?
+        assert r.score == 0.8
+        assert r.passed
+        assert (r.feedback ?? "") == "clear and correct"
+    }
+}
+
+test "pure metric rejects effectful names" {
+    let ex = make_example(Map.new<str, std.json.Value>())
+    let cfg = parse_metric_config("llm_judge:field=answer")?
+    let bad: u64 = try { eval_metric(cfg, ex, make_prediction("Paris"))?; 0 } catch { MetricError { .. } => 1 }
+    assert bad == 1
+}
+
+test "exec metric sends stdin and parses stdout json" {
+    let ex = make_example(Map.new<str, std.json.Value>())
+    let cfg = MetricConfig {
+        name: "exec",
+        field: "answer",
+        command: "cat >/dev/null; printf '{\"score\": 0.75, \"feedback\": \"from script\"}'",
+    }
+    provide { std.sys.Host } {
+        let r = eval_exec_metric(cfg, ex.clone(), make_prediction("Paris"), "{}")?
+        assert r.score == 0.75
+        assert r.passed
+        assert (r.feedback ?? "") == "from script"
+        let bad_cfg = MetricConfig { name: "exec", command: "exit 3" }
+        let bad: u64 = try { eval_exec_metric(bad_cfg, ex.clone(), make_prediction("Paris"), "{}")?; 0 } catch { MetricError { message } => if message.contains("code 3") { 1 } else { 2 } }
+        assert bad == 1
+        let slow_cfg = MetricConfig { name: "exec", command: "sleep 2", timeout_ms: 100 }
+        let slow: u64 = try { eval_exec_metric(slow_cfg, ex, make_prediction("Paris"), "{}")?; 0 } catch { MetricError { message } => if message.contains("timed out") { 1 } else { 2 } }
+        assert slow == 1
+    }
+}

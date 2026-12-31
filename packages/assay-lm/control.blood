@@ -1,0 +1,254 @@
+/// Pure control logic for LM calls: token-bucket limits, retry backoff,
+/// pricing, token estimates, and content-addressed cache keys.
+namespace assay.lm
+
+/// One model price entry. Prices are USD per million tokens.
+@derive(std.Json)
+pub struct PricingEntry {
+    pub model: str,
+    pub prompt_per_mtok: f64,
+    pub completion_per_mtok: f64,
+    pub cached_per_mtok: f64,
+}
+
+/// Reference list prices for common models. They are examples; pass your own
+/// table to `estimate_cost` when prices change or for other models.
+pub fn default_pricing() -> Vec<PricingEntry> {
+    let out = Vec.new<PricingEntry>()
+    out.push(PricingEntry { model: "gpt-4o-mini", prompt_per_mtok: 0.15, completion_per_mtok: 0.60, cached_per_mtok: 0.075 })
+    out.push(PricingEntry { model: "gpt-4o", prompt_per_mtok: 2.50, completion_per_mtok: 10.00, cached_per_mtok: 1.25 })
+    out.push(PricingEntry { model: "claude-3-5-haiku", prompt_per_mtok: 0.80, completion_per_mtok: 4.00, cached_per_mtok: 0.08 })
+    out.push(PricingEntry { model: "claude-sonnet-4", prompt_per_mtok: 3.00, completion_per_mtok: 15.00, cached_per_mtok: 0.30 })
+    out.push(PricingEntry { model: "gemini-2.0-flash", prompt_per_mtok: 0.10, completion_per_mtok: 0.40, cached_per_mtok: 0.025 })
+    out
+}
+
+/// Find the longest matching pricing entry. Exact names win, then prefixes.
+pub fn lookup_price(pricing: Vec<PricingEntry>, model: str) -> Option<PricingEntry> {
+    let best: Option<PricingEntry> = .None
+    let best_len: u64 = 0
+    for entry in pricing.clone() {
+        if entry.model == model {
+            return .Some(entry.clone())
+        }
+        if entry.model != "*" && model.starts_with(entry.model) && entry.model.len() > best_len {
+            best_len = entry.model.len()
+            best = .Some(entry.clone())
+        }
+    }
+    if best.is_some() {
+        return best
+    }
+    for entry in pricing.clone() {
+        if entry.model == "*" {
+            return .Some(entry.clone())
+        }
+    }
+    Option.None
+}
+
+/// Estimate the USD cost of one call. Cached prompt tokens use the cached price
+/// (or the normal prompt price when the cached price is zero).
+pub fn estimate_cost(pricing: Vec<PricingEntry>, model: str, usage: assay.core.Usage) -> f64 {
+    let entry = match lookup_price(pricing, model) {
+        .Some(e) => e,
+        .None => return 0.0,
+    }
+    let cached = std.num.min(usage.cached_tokens, usage.prompt_tokens)
+    let uncached = usage.prompt_tokens - cached
+    let cached_rate = if entry.cached_per_mtok > 0.0 { entry.cached_per_mtok } else { entry.prompt_per_mtok }
+    (uncached.to_f64() * entry.prompt_per_mtok + cached.to_f64() * cached_rate
+        + usage.completion_tokens.to_f64() * entry.completion_per_mtok) / 1_000_000.0
+}
+
+/// Retry settings. `jitter_ms` bounds a deterministic per-attempt jitter.
+@derive(Copy, std.Json)
+pub struct BackoffConfig {
+    pub max_retries: u32 = 3,
+    pub base_ms: u64 = 250,
+    pub max_ms: u64 = 10_000,
+    pub jitter_ms: u64 = 100,
+    pub jitter_seed: u64 = 0,
+}
+
+fn xorshift64(seed: u64) -> u64 {
+    let x = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed }
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+/// Exponential backoff delay with deterministic jitter for `attempt` (0-based).
+pub fn backoff_delay_ms(cfg: BackoffConfig, attempt: u32, seed: u64) -> u64 {
+    let shift = if attempt > 20 { 20 } else { attempt }
+    let raw = cfg.base_ms << shift
+    let exp = std.num.min(raw, cfg.max_ms)
+    let jitter = if cfg.jitter_ms == 0 {
+        0
+    } else {
+        let mixed = xorshift64(xorshift64(seed ^ attempt.to_u64()))
+        mixed % (cfg.jitter_ms + 1)
+    }
+    std.num.min(exp + jitter, cfg.max_ms)
+}
+
+/// Parse a numeric `Retry-After` header (seconds) into milliseconds.
+pub fn parse_retry_after_ms(value: str) -> Option<u64> {
+    let t = value.trim().clone()
+    if t.is_empty() {
+        return .None
+    }
+    let secs = try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if secs > 86_400 {
+        .Some(86_400_000)
+    } else {
+        .Some(secs * 1_000)
+    }
+}
+
+/// Token-bucket state for requests-per-minute and tokens-per-minute limits.
+/// A zero limit disables that bucket.
+@derive(Copy, std.Json)
+pub struct RateLimiterState {
+    pub rpm_limit: u64,
+    pub tpm_limit: u64,
+    pub rpm_tokens: f64,
+    pub tpm_tokens: f64,
+    pub last_ms: u64,
+}
+
+/// Result of one token-bucket reservation.
+@derive(Copy, std.Json)
+pub struct RateDecision {
+    pub allowed: bool,
+    pub wait_ms: u64,
+}
+
+/// Create a limiter with full buckets for the given per-minute limits.
+pub fn new_rate_limiter(rpm_limit: u64, tpm_limit: u64) -> RateLimiterState {
+    RateLimiterState {
+        rpm_limit: rpm_limit,
+        tpm_limit: tpm_limit,
+        rpm_tokens: rpm_limit.to_f64(),
+        tpm_tokens: tpm_limit.to_f64(),
+        last_ms: 0,
+    }
+}
+
+fn refill(tokens: f64, limit: u64, elapsed_ms: f64) -> f64 {
+    if limit == 0 {
+        0.0
+    } else {
+        std.f64.min(limit.to_f64(), tokens + elapsed_ms * limit.to_f64() / 60_000.0)
+    }
+}
+
+fn wait_for_deficit(deficit: f64, limit: u64) -> u64 {
+    if limit == 0 || deficit <= 0.0 {
+        0
+    } else {
+        let raw = ((deficit * 60_000.0) / limit.to_f64()).to_u64()
+        std.num.max(raw + 1, 1)
+    }
+}
+
+/// Apply one reservation. If the request must wait, the state is unchanged
+/// except for refilling tokens and advancing `last_ms`.
+pub fn reserve_rate(limiter: RateLimiterState, now_ms: u64, est_tokens: u64) -> (RateLimiterState, RateDecision) {
+    let l: RateLimiterState = limiter
+    if l.rpm_limit == 0 && l.tpm_limit == 0 {
+        return (l, RateDecision { allowed: true, wait_ms: 0 })
+    }
+    let elapsed = if now_ms > l.last_ms { (now_ms - l.last_ms).to_f64() } else { 0.0 }
+    l.rpm_tokens = refill(l.rpm_tokens, l.rpm_limit, elapsed)
+    l.tpm_tokens = refill(l.tpm_tokens, l.tpm_limit, elapsed)
+    if now_ms > l.last_ms {
+        l.last_ms = now_ms
+    }
+    let need_tpm = l.tpm_limit > 0 && est_tokens > 0
+    let ask_tpm = if need_tpm { std.num.min(est_tokens, l.tpm_limit) } else { 0 }
+    let rpm_ok = l.rpm_limit == 0 || l.rpm_tokens >= 1.0
+    let tpm_ok = !need_tpm || l.tpm_tokens >= ask_tpm.to_f64()
+    if rpm_ok && tpm_ok {
+        if l.rpm_limit > 0 {
+            l.rpm_tokens -= 1.0
+        }
+        if need_tpm {
+            l.tpm_tokens -= ask_tpm.to_f64()
+        }
+        return (l, RateDecision { allowed: true, wait_ms: 0 })
+    }
+    let wait_rpm = if !rpm_ok { wait_for_deficit(1.0 - l.rpm_tokens, l.rpm_limit) } else { 0 }
+    let wait_tpm = if !tpm_ok { wait_for_deficit(ask_tpm.to_f64() - l.tpm_tokens, l.tpm_limit) } else { 0 }
+    (l, RateDecision { allowed: false, wait_ms: std.num.max(wait_rpm, wait_tpm) })
+}
+
+/// Rough token estimate: four bytes per token plus message overhead.
+pub fn estimate_prompt_tokens(messages: Vec<assay.core.Message>) -> u64 {
+    let bytes: u64 = 0
+    for m in messages.clone() {
+        bytes += m.content.len() + m.role.len()
+    }
+    (bytes + 3) / 4 + messages.len() * 4
+}
+
+/// Estimate input plus requested output tokens for rate limiting.
+pub fn estimate_request_tokens(req: assay.core.LmRequest) -> u64 {
+    estimate_prompt_tokens(req.messages.clone()) + req.max_tokens
+}
+
+/// Lowercase hex SHA-256 of a UTF-8 string.
+pub fn sha256_hex(data: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(data))
+    let v = Vec.new<u8>()
+    for i in 0..32 {
+        v.push(digest[i])
+    }
+    std.text.to_hex(v)
+}
+
+@derive(std.Json)
+struct CacheKeyMessage {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json)
+struct CacheKeyInput {
+    provider: str,
+    base_url: str,
+    model: str,
+    temperature: f64,
+    max_tokens: u64,
+    seed: Option<u64>,
+    messages: Vec<CacheKeyMessage>,
+}
+
+/// Content-addressed cache key over provider, base URL, model, sampling
+/// parameters, seed, and message order/content.
+pub fn cache_key(provider: str, base_url: str, req: assay.core.LmRequest) -> str {
+    let p = std.text.ascii_lower_str(provider.trim())
+    let base = trim_trailing_slashes(base_url)
+    let msgs = Vec.new<CacheKeyMessage>()
+    for m in req.messages.clone() {
+        msgs.push(CacheKeyMessage { role: m.role.clone(), content: m.content.clone() })
+    }
+    let input = CacheKeyInput {
+        provider: p,
+        base_url: base,
+        model: req.model.clone(),
+        temperature: req.temperature,
+        max_tokens: req.max_tokens,
+        seed: req.seed,
+        messages: msgs,
+    }
+    sha256_hex(std.json.encode(input))
+}
+
+/// Milliseconds on the monotonic clock.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}

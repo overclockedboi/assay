@@ -1,0 +1,241 @@
+/// Live `assay.core.LmClient` layer for OpenAI-compatible, Anthropic, and Gemini
+/// HTTP APIs, with cache lookup, token-bucket rate limiting, retries, and cost
+/// accounting.
+///
+/// Security warning: HTTPS uses the Blood TLS stack from `pkg/http`, which is
+/// early pre-alpha and unaudited. Do not use it in production.
+namespace assay.lm
+
+/// Configuration for the live LM layer.
+@derive(std.Json)
+pub struct LiveLmConfig {
+    pub provider: str,
+    pub model: str = ""
+    pub base_url: str = ""
+    pub api_key: str = ""
+    pub temperature: f64 = 0.0
+    pub max_tokens: u64 = 512
+    pub rpm_limit: u64 = 0
+    pub tpm_limit: u64 = 0
+    pub backoff: BackoffConfig = BackoffConfig {}
+    pub cache_db: str = ""
+    pub pricing: Vec<PricingEntry> = []
+    pub timeout_ms: u64 = 60_000
+}
+
+/// Start from an `assay.toml` LM config. The API key stays empty; fill it from
+/// `resolve_api_key` or your own secret source.
+pub fn config_from_lm_config(lm: assay.core.LmConfig) -> LiveLmConfig {
+    LiveLmConfig {
+        provider: lm.provider.clone(),
+        model: lm.model.clone(),
+        base_url: lm.base_url.clone(),
+        api_key: "",
+        temperature: lm.temperature,
+        max_tokens: 512,
+        rpm_limit: lm.rpm_limit,
+        tpm_limit: lm.tpm_limit,
+        backoff: BackoffConfig {},
+        cache_db: lm.cache_db.clone(),
+        pricing: default_pricing(),
+        timeout_ms: 60_000,
+    }
+}
+
+/// Read an API key from the named environment variable, or the provider's
+/// standard variable when `api_key_env` is empty.
+pub fn resolve_api_key(provider: str, api_key_env: str) -> str needs { std.sys.Env } fails { assay.core.LmError } {
+    let p = canonical_provider(provider)?
+    let var_name = if !api_key_env.trim().is_empty() {
+        api_key_env.trim().clone()
+    } else if p == "openai" {
+        "OPENAI_API_KEY"
+    } else if p == "anthropic" {
+        "ANTHROPIC_API_KEY"
+    } else {
+        "GEMINI_API_KEY"
+    }
+    match std.sys.Env.var_non_empty(var_name.clone()) {
+        .Some(v) => v,
+        .None => fail assay.core.LmError.Auth { message: "missing API key in environment variable '$var_name'" },
+    }
+}
+
+struct LiveState {
+    limiter: RateLimiterState,
+}
+
+fn new_live_state_from_config(config: LiveLmConfig) -> std.sync.Shared<std.sync.Mutex<LiveState>> {
+    std.sync.Shared.new_mutex(LiveState { limiter: new_rate_limiter(config.rpm_limit, config.tpm_limit) })
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    let capped = std.num.min(ms, 3_600_000)
+    if capped > 0 {
+        std.sys.Clock.sleep(std.time.millis(capped.to_i64()))
+    }
+}
+
+fn map_client_error(err: http.ClientError) -> assay.core.LmError {
+    let text = err.describe()
+    match err {
+        .Response { status, .. } => {
+            let code = status.to_u64()
+            if code == 401 || code == 403 {
+                assay.core.LmError.Auth { message: text }
+            } else if code == 429 {
+                assay.core.LmError.RateLimited { retry_after_ms: Option.None }
+            } else {
+                assay.core.LmError.Http { status: code, message: text }
+            }
+        },
+        _ => assay.core.LmError.Network { message: text },
+    }
+}
+
+fn apply_cost(pricing: Vec<PricingEntry>, model: str, resp: assay.core.LmResponse) -> assay.core.LmResponse {
+    let u = resp.usage
+    let cost = estimate_cost(pricing, model, u)
+    assay.core.LmResponse {
+        text: resp.text.clone(),
+        usage: assay.core.Usage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            cached_tokens: u.cached_tokens,
+            latency_ms: u.latency_ms,
+            cost_usd: cost,
+        },
+    }
+}
+
+/// Live HTTP LM layer. Provide it with an `http.Client` provider:
+///
+/// ```blood
+/// provide { http.Client.Host, assay.lm.LmClient.Live(config) } {
+///     let _ = assay.core.LmClient.complete(req)?
+/// }
+/// ```
+///
+/// In tests, provide `http.Client.Stub`, `std.sys.MemFs`, and a fixed clock.
+/// Requests are cached in `config.cache_db` when that path is non-empty. The
+/// layer retries 429 and 5xx responses and retryable transport errors with
+/// exponential backoff, honors numeric `Retry-After` seconds, and sleeps for
+/// token-bucket waits from `rpm_limit` and `tpm_limit`.
+pub layer LmClient.Live(config: LiveLmConfig): assay.core.LmClient needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<LiveState>> = new_live_state_from_config(config)
+
+    fn complete(req: assay.core.LmRequest) -> assay.core.LmResponse fails { assay.core.LmError } {
+        let model = if req.model.trim().is_empty() { config.model.trim().clone() } else { req.model.trim().clone() }
+        let temperature = if req.temperature == 0.0 { config.temperature } else { req.temperature }
+        let max_tokens = if req.max_tokens == 0 { config.max_tokens } else { req.max_tokens }
+        let work = assay.core.LmRequest {
+            provider: req.provider.clone(),
+            model: model.clone(),
+            messages: req.messages.clone(),
+            temperature: temperature,
+            max_tokens: max_tokens,
+            seed: req.seed,
+        }
+        let p = canonical_provider(if work.provider.trim().is_empty() { config.provider.clone() } else { work.provider.clone() })?
+        let timeout = if config.timeout_ms > 0 {
+            http.ClientTimeout { total_ms: config.timeout_ms }
+        } else {
+            http.ClientTimeout.default()
+        }
+
+        let key = if config.cache_db.trim().is_empty() { "" } else { cache_key(p.clone(), config.base_url.clone(), work.clone()) }
+        if !config.cache_db.trim().is_empty() {
+            let cached = try { cache_get(config.cache_db.clone(), key.clone())? } catch {
+                StoreError { message } => fail assay.core.LmError.Parse { message: "cache read: $message" },
+            }
+            match cached {
+                .Some(resp) => return apply_cost(config.pricing.clone(), work.model.clone(), resp),
+                .None => {},
+            }
+        }
+
+        let url = provider_url(p.clone(), config.base_url.clone(), work.model.clone())?
+        let body = encode_request_body(p.clone(), work.clone())?
+        let pairs = header_pairs(p.clone(), config.api_key.clone())?
+        let est = estimate_request_tokens(work.clone())
+
+        let attempt: u32 = 0
+        loop {
+            loop {
+                let now = now_ms()
+                let decision = std.sync.Shared.with_mutex<LiveState, RateDecision>(state, |mut st: LiveState| -> RateDecision {
+                    let (next, d) = reserve_rate(st.limiter, now, est)
+                    st.limiter = next
+                    d
+                })
+                if decision.allowed {
+                    break
+                }
+                sleep_ms(decision.wait_ms)
+            }
+            let request: http.ClientRequest = try {
+                let built = http.ClientRequest.post(url.clone()).with_json_body(body.clone())
+                for pair in pairs.clone() {
+                    let (name, value) = pair
+                    built = built.with_header(name.clone(), value.clone())?
+                }
+                built.with_timeout(timeout)
+            } catch {
+                err => {
+                    let _ = err
+                    fail assay.core.LmError.Auth { message: "request header is invalid; check the API key" }
+                },
+            }
+            let res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
+            match res {
+                .Ok(response) => {
+                    let status = response.status.to_u64()
+                    let retry_after: Option<u64> = match response.header("retry-after") {
+                        .Some(v) => parse_retry_after_ms(v),
+                        .None => Option.None,
+                    }
+                    let body_res: Result<str, http.ClientError> = try response.text()
+                    let text = match body_res {
+                        .Ok(t) => t,
+                        .Err(err) => fail map_client_error(err),
+                    }
+                    if status >= 200 && status < 300 {
+                        let parsed = parse_response_body(p.clone(), text)?
+                        let out = apply_cost(config.pricing.clone(), work.model.clone(), parsed)
+                        if !config.cache_db.trim().is_empty() {
+                            let _ = try { cache_put(config.cache_db.clone(), key.clone(), out.clone(), now_ms())? } catch {
+                                StoreError { message } => fail assay.core.LmError.Parse { message: "cache write: $message" },
+                            }
+                        }
+                        return out
+                    }
+                    if status == 401 || status == 403 {
+                        fail assay.core.LmError.Auth { message: parse_error_message(p.clone(), text) }
+                    }
+                    if (status == 429 || status >= 500) && attempt < config.backoff.max_retries {
+                        let delay = match retry_after {
+                            .Some(ms) => ms,
+                            .None => backoff_delay_ms(config.backoff, attempt, config.backoff.jitter_seed),
+                        }
+                        sleep_ms(delay)
+                        attempt += 1
+                        continue
+                    }
+                    if status == 429 {
+                        fail assay.core.LmError.RateLimited { retry_after_ms: retry_after }
+                    }
+                    fail assay.core.LmError.Http { status: status, message: parse_error_message(p.clone(), text) }
+                },
+                .Err(err) => {
+                    if err.is_retryable() && attempt < config.backoff.max_retries {
+                        let delay = backoff_delay_ms(config.backoff, attempt, config.backoff.jitter_seed)
+                        sleep_ms(delay)
+                        attempt += 1
+                        continue
+                    }
+                    fail map_client_error(err)
+                },
+            }
+        }
+    }
+}

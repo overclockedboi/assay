@@ -21,18 +21,20 @@ mind:
 Checked against the installed toolchain and skill:
 
 - JSON: `std.json` (`std.json.Value`, `@derive(std.Json)`). There is no `pkg/json`.
-- Toml and CSV: first-party `toml` and `csv` packages, both pure and already locked here.
+- Toml, CSV, regex: first-party packages, all pure and locked here.
 - CLI: `@derive(cli.Command)` is part of `std`.
 - Concurrency: `std.tasks` (`Tasks` service, scope frames with `max_concurrency`). Packages
   declare the `.Scheduler` capability.
-- Storage: `pkg/bsqlite` has capabilities `[Clock, Fs, Random, Stdio]`.
-- HTTP: `pkg/http` has `[Clock, Fs, Net, Process, Random, Scheduler]`; HTTPS needs
-  `pkg/http.tls`, which is marked unaudited and not for production use.
+- Storage: `pkg/bsqlite` has capabilities `[Clock, Fs, Random, Stdio]` and supports WAL
+  (`PRAGMA journal_mode=WAL`) with parameter binding and owned row sets.
+- HTTP: `pkg/http` has `[Clock, Fs, Net, Process, Random, Scheduler]`; HTTPS uses Blood's TLS
+  stack from `pkg/tls`, which is early pre-alpha and unaudited. `http.Client` needs
+  `http.Client.Host` at program roots or `http.Client.Stub` in tests.
 - Terminal UI: `pkg/tui` / `pkg/terminal` need `Env` and FFI, so a TUI stays inside the CLI
   package. Core packages must stay FFI-free.
 - C ABI: `blood build --emit cdylib --emit-header` and `@derive(abi.C)` exist.
-- Deterministic tests: `std.sys.MemFs`, `std.sys.Clock.{Test,Fixed}`, `std.sys.Env.Test`,
-  `std.sys.Stdio.Capture`, `std.sys.Process.Test`, and custom effect layers.
+- Deterministic tests: `std.sys.MemFs`, `std.sys.Clock.{Fixed,Test}`, `std.sys.Env.Fixed/Test`,
+  `std.sys.Stdio.Capture`, `std.sys.Process.Test`, `http.Client.Stub`, and custom effect layers.
 
 DSPy facts (dspy 3.5.1, released 2026-12-18):
 
@@ -48,12 +50,12 @@ DSPy facts (dspy 3.5.1, released 2026-12-18):
 
 ```text
 assay/
-├── workspace.blood              # members: ["packages/*"], toolchain: "0.0.28"
-├── package.lock                 # locked toml, csv
+├── workspace.blood              # members: ["packages/*"], toolchain: "0.0.28", grants for http deps
+├── package.lock                 # locked bsqlite, csv, html, http, regex, schedule, tls, tls.io, toml
 ├── packages/
 │   ├── assay-core/              # IMPLEMENTED
-│   ├── assay-lm/                # planned
-│   ├── assay-metrics/           # planned
+│   ├── assay-metrics/           # IMPLEMENTED
+│   ├── assay-lm/                # IMPLEMENTED
 │   ├── assay-opt/               # planned
 │   ├── assay-cli/               # planned
 │   └── assay-ffi/               # planned
@@ -71,7 +73,8 @@ assay/
 
 - Verified `blood 0.0.28`, read the installed skill and reference guides, and checked package
   names and capability sets.
-- Created the workspace, pinned `0.0.28`, locked `toml` and `csv`, and added `blood-lint.json`.
+- Created the workspace, pinned `0.0.28`, locked first-party packages, and added
+  `blood-lint.json`.
 
 ### Phase 1: `assay-core` - implemented, refinements possible
 
@@ -99,30 +102,63 @@ Known limits in Phase 1:
 
 Gate: `blood check`, `blood test`, and `blood lint` pass.
 
-### Phase 2: `assay-lm` and `assay-metrics` - next
+### Phase 2: `assay-metrics` and `assay-lm` - implemented, refinements possible
 
-`assay-lm`:
+`assay-metrics` (`packages/assay-metrics`, namespace `assay.metrics`, `caps: [.Process]`):
 
-- `LmClient` live layers for OpenAI-compatible endpoints, Anthropic, and Gemini using
-  `pkg/http` (+ `pkg/http.tls` with an explicit warning that it is unaudited).
-- Token-bucket RPM/TPM rate limiting, exponential backoff with seeded jitter for 429/5xx and
-  `Retry-After`, and token/USD accounting with a configurable pricing table.
-- Content-addressed cache and run store in `pkg/bsqlite` (WAL): keys include provider,
-  base URL, model, sampling parameters, seed, and canonical messages; tables for `runs`,
-  `trials`, and `pareto_entries` for `--resume`.
-- Deterministic tests using `std.sys.Clock.Test` / fixed layers and fault-injecting mock layers.
+- `MetricConfig` and `parse_metric_config` for `name:key=value,...` specs.
+- Pure metrics: `exact_match`, `token_f1`, `contains`, `regex`, `json_valid`,
+  `json_field_match`, with field selection, case/whitespace/punctuation options, threshold, and
+  feedback.
+- `eval_llm_judge`: judge model through `assay.core.LmClient`, rubric, and JSON score/feedback
+  parsing (tolerates code fences and surrounding text).
+- `json_field_match` honors `expected_field` (JSON object or JSON string in the example) and
+  applies `ignore_case`, `normalize_whitespace`, and `strip_punctuation` when comparing fields.
+- `eval_exec_metric`: `{example, prediction, trace}` JSON on stdin, `{score, feedback}` JSON on
+  stdout, subprocess timeout (`timeout_ms`, default 30 seconds), and clear errors.
+- 8 offline tests, all passing.
 
-`assay-metrics`:
+`assay-lm` (`packages/assay-lm`, namespace `assay.lm`, `deps: http, bsqlite`):
 
-- `MetricResult { score, passed, feedback }`.
-- `exact_match`, `token_f1`, `contains`, `regex`, `json_valid`, `json_field_match`,
-  `llm_judge` (judge `LmClient` plus rubric), and `exec_metric` (subprocess JSON on stdin,
-  `{score, feedback}` on stdout, with timeout and clear errors).
-- Tests for every metric; `exec_metric` runs offline commands only.
+- `codecs.blood`: OpenAI-compatible, Anthropic, and Gemini endpoint/auth-header/body/response
+  codecs; text and usage extraction; error message extraction.
+- `control.blood`: token-bucket RPM/TPM limiter (`new_rate_limiter`, `reserve_rate`), exponential
+  backoff with deterministic seeded jitter (`backoff_delay_ms`), numeric `Retry-After` parsing,
+  pricing lookup and cost estimation, token estimates, SHA-256 content-addressed `cache_key`.
+- `store.blood`: `pkg/bsqlite` cache and run store in WAL mode with `cache_entries`, `runs`,
+  `trials`, and `pareto_entries` tables and typed save/load/clear helpers; Pareto replacement
+  runs in one transaction.
+- `live.blood`: `LiveLmConfig`, `config_from_lm_config`, `resolve_api_key`, and the
+  `LmClient.Live` layer using `http.Client`; cache lookup/write, token-bucket waits on every
+  attempt (including retries), retries on 429/5xx and retryable transport errors,
+  auth/rate-limit/HTTP error mapping, config sampling fallbacks for `temperature` and
+  `max_tokens`, and cost accounting. Cache hits are served before API-key header checks.
+- 12 offline tests, all passing: all three codecs, response/error parsing, cache key behavior,
+  backoff/retry-after/pricing, rate limiter, SQLite cache and run-store round-trips, live layer
+  through `http.Client.Stub` (cache reuse, auth failure, 429 retry exhaustion, config sampling
+  defaults), and environment key lookup.
+- Workspace dependencies locked: `http`, `bsqlite`, `html`, `schedule`, `tls`, `tls.io`; grants
+  for `http` transitive deps live in `workspace.blood`.
 
-Gate: `blood check`, `blood test`, `blood lint`.
+Known limits in Phase 2:
 
-### Phase 3: `assay-opt` - planned
+- Provider codecs and the live layer have not been tested against real OpenAI, Anthropic, or
+  Gemini endpoints. CI uses offline stub and unit tests only.
+- `Retry-After` parsing supports numeric seconds; HTTP-date values are ignored.
+- Anthropic/Gemini request mapping is basic (system prompt joined, roles mapped, no tool/vision
+  blocks); `seed` is sent to OpenAI-compatible and Gemini, not Anthropic.
+- The live layer enforces one request at a time per layer instance and uses a mutex for its
+  limiter; parallel scheduling arrives with `assay-opt`'s evaluator.
+- TLS is Blood's pre-alpha, unaudited stack from `pkg/tls`/`pkg/http`. Do not use it in
+  production.
+- `runs`, `trials`, and `pareto_entries` helpers exist, but no optimizer uses them yet.
+- The default pricing table contains reference list prices; pass your own table or update it
+  when prices change.
+
+Gate: `blood check`, `blood test` (30 tests total), and `blood lint` pass (exit 0; only
+advice-level findings remain).
+
+### Phase 3: `assay-opt` - next
 
 - Bounded-concurrency `Evaluator` using `std.tasks` with progress callbacks, mean score, pass
   rate, latency p50/p95/p99, cache hit rate, tokens, and USD cost.
@@ -135,7 +171,7 @@ Gate: `blood check`, `blood test`, `blood lint`.
   (`max_metric_calls`, `max_usd`, `max_generations`).
 - `SIMBA`: high-variance minibatch mining, winning-rollout demos, and introspective rule
   synthesis from wins versus failures.
-- SQLite checkpoint/resume support.
+- SQLite checkpoint/resume wiring through `assay.lm`'s run store.
 - Offline deterministic tests proving each optimizer improves validation score on synthetic
   tasks, with fixed seeds.
 
@@ -178,4 +214,5 @@ or warnings.
 - Every external I/O and nondeterminism goes through a typed effect, so tests can inject
   deterministic layers.
 - Pin Blood 0.0.28. Upgrade deliberately, rerun gates, and update `package.lock`.
-- Document supported and unsupported behavior honestly, especially DSPy interop limits.
+- Document supported and unsupported behavior honestly, especially DSPy interop limits and
+  unaudited TLS.

@@ -1,0 +1,9 @@
+Package {
+    name: "assay.metrics"
+    version: "0.1.0"
+    caps: [.Process]
+    deps: [
+        Dep { name: "assay.core" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}
