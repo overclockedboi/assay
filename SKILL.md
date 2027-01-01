@@ -55,7 +55,9 @@ into the default entry.
   wrapper not yet built.
 - `examples/`: `ticket-router`, `json-extractor`, `math-cot` plus `verify.py`.
 - `benchmarks/`: local mock LLM server, Assay vs DSPy 3.5.1 scripts, results in
-  `benchmarks/results/bench.json` (500 examples) and `bench_scale.json` (2,000 examples).
+  `benchmarks/results/bench.json` (500 examples) and `bench_scale.json` (2,000 examples), and
+  `benchmarks/widgets` (`assay.bench.widgets`), the native Blood PNG chart generator using
+  `image`, `text.font`, and `svg`.
 - `README.md`, `PLAN.md`, `CHANGELOG.md`, `SECURITY.md`, `CONTRIBUTING.md`.
 
 ## CLI quick reference
@@ -189,8 +191,10 @@ works). It supports comma-separated `--concurrency` values from 1 to 128, `--exa
 `--reps`, `--out`, and `--file-name`; it asserts both sides score 1.0 with zero Assay errors
 and records scores, binary size, and per-side peak RSS. See README Speed for measured
 500-example (16/64/128) and 2,000-example (16/64/128) results; do not claim results without a
-real run. All Assay product code is Blood; Python is only for the DSPy 3.5.1 comparison and
-local benchmark/example scripts.
+real run. Regenerate the README hero and charts from the result JSON files with
+`blood run assay.bench.widgets.main --release` from the repository root (needs a TrueType font).
+All Assay product code and the chart generator are Blood; Python is only for the DSPy 3.5.1
+comparison and local benchmark/example scripts.
 
 ## Known limits
 

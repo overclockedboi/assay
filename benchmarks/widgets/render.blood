@@ -1,0 +1,488 @@
+/// Generic graphics layer for the README chart generator: colors, gradients,
+/// rounded shapes, TrueType text rasterization, font loading, and PNG output.
+namespace assay.bench.widgets
+
+struct WidgetError {
+    message: str
+}
+
+@derive(Copy)
+struct Color {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+@derive(Copy)
+struct Glow {
+    cx: f64
+    cy: f64
+    rx: f64
+    ry: f64
+    color: Color
+    strength: f64
+}
+
+fn widget_err(message: str) -> WidgetError {
+    WidgetError { message: message.clone() }
+}
+
+fn white() -> Color { Color { r: 248, g: 250, b: 252, a: 255 } }
+fn soft() -> Color { Color { r: 238, g: 214, b: 218, a: 255 } }
+fn muted() -> Color { Color { r: 190, g: 151, b: 158, a: 255 } }
+fn faint() -> Color { Color { r: 139, g: 106, b: 113, a: 255 } }
+fn red_bright() -> Color { Color { r: 255, g: 86, b: 102, a: 255 } }
+fn red_dark() -> Color { Color { r: 159, g: 18, b: 57, a: 255 } }
+fn amber() -> Color { Color { r: 245, g: 158, b: 11, a: 255 } }
+fn amber_dark() -> Color { Color { r: 180, g: 83, b: 9, a: 255 } }
+fn card_top() -> Color { Color { r: 38, g: 11, b: 18, a: 255 } }
+fn card_bottom() -> Color { Color { r: 23, g: 7, b: 11, a: 255 } }
+fn pill_fill() -> Color { Color { r: 66, g: 14, b: 24, a: 255 } }
+fn pill_border() -> Color { Color { r: 255, g: 96, b: 112, a: 255 } }
+fn pill_text() -> Color { Color { r: 255, g: 150, b: 160, a: 255 } }
+
+fn mix(a: Color, b: Color, t: f64) -> Color {
+    let u = std.f64.clamp(t, 0.0, 1.0)
+    let r = a.r.to_f64() + (b.r.to_f64() - a.r.to_f64()) * u
+    let g = a.g.to_f64() + (b.g.to_f64() - a.g.to_f64()) * u
+    let bl = a.b.to_f64() + (b.b.to_f64() - a.b.to_f64()) * u
+    let al = a.a.to_f64() + (b.a.to_f64() - a.a.to_f64()) * u
+    Color { r: r.to_u64().to_u8(), g: g.to_u64().to_u8(), b: bl.to_u64().to_u8(), a: al.to_u64().to_u8() }
+}
+
+fn blend_at(mut canvas: svg.Canvas, x: u64, y: u64, r: f64, g: f64, b: f64, alpha: f64) {
+    if x >= canvas.width || y >= canvas.height || alpha <= 0.0 {
+        return
+    }
+    let a = std.f64.clamp(alpha, 0.0, 1.0)
+    let idx = (y * canvas.width + x) * 4
+    let old_r = canvas.pixels[idx].to_f64()
+    let old_g = canvas.pixels[idx + 1].to_f64()
+    let old_b = canvas.pixels[idx + 2].to_f64()
+    let nr = old_r + (r - old_r) * a
+    let ng = old_g + (g - old_g) * a
+    let nb = old_b + (b - old_b) * a
+    canvas.pixels[idx] = nr.to_u64().to_u8()
+    canvas.pixels[idx + 1] = ng.to_u64().to_u8()
+    canvas.pixels[idx + 2] = nb.to_u64().to_u8()
+    canvas.pixels[idx + 3] = 255u8
+}
+
+fn blend_color(mut canvas: svg.Canvas, x: u64, y: u64, c: Color, opacity: f64) {
+    let a = (c.a.to_f64() / 255.0) * opacity
+    blend_at(mut canvas, x, y, c.r.to_f64(), c.g.to_f64(), c.b.to_f64(), a)
+}
+
+fn make_background(w: u64, h: u64, glows: [Glow]) -> svg.Canvas {
+    let bg_top = Color { r: 15, g: 2, b: 5, a: 255 }
+    let bg_bottom = Color { r: 49, g: 6, b: 12, a: 255 }
+    let pixels = Vec.zeroed_u8(w * h * 4)
+    let canvas = svg.Canvas { width: w, height: h, pixels: pixels }
+    let y: u64 = 0
+    while y < h {
+        let t = y.to_f64() / (h - 1).to_f64()
+        let base = mix(bg_top, bg_bottom, t)
+        let base_r = base.r.to_f64()
+        let base_g = base.g.to_f64()
+        let base_b = base.b.to_f64()
+        let x: u64 = 0
+        while x < w {
+            let rr = base_r
+            let gg = base_g
+            let bb = base_b
+            for glow in glows {
+                let dx = (x.to_f64() - glow.cx) / glow.rx
+                let dy = (y.to_f64() - glow.cy) / glow.ry
+                let d = std.f64.sqrt(dx * dx + dy * dy)
+                let q = std.f64.clamp((1.18 - d) / 0.72, 0.0, 1.0)
+                let fall = q * q * (3.0 - 2.0 * q)
+                let a = glow.strength * fall
+                rr += (glow.color.r.to_f64() - rr) * a
+                gg += (glow.color.g.to_f64() - gg) * a
+                bb += (glow.color.b.to_f64() - bb) * a
+            }
+            let idx = (y * w + x) * 4
+            canvas.pixels[idx] = rr.to_u64().to_u8()
+            canvas.pixels[idx + 1] = gg.to_u64().to_u8()
+            canvas.pixels[idx + 2] = bb.to_u64().to_u8()
+            canvas.pixels[idx + 3] = 255u8
+            x += 1
+        }
+        y += 1
+    }
+    let dot_color = Color { r: 255, g: 255, b: 255, a: 15 }
+    let dy: u64 = 26
+    while dy < h {
+        let dx0: u64 = 26
+        while dx0 < w {
+            for oy in 0..2u64 {
+                for ox in 0..2u64 {
+                    blend_color(mut canvas, dx0 + ox, dy + oy, dot_color, 1.0)
+                }
+            }
+            dx0 += 30
+        }
+        dy += 30
+    }
+    let border = Color { r: 255, g: 255, b: 255, a: 18 }
+    for bx in 0..w {
+        blend_color(mut canvas, bx, 0, border, 1.0)
+        blend_color(mut canvas, bx, 1, border, 1.0)
+        blend_color(mut canvas, bx, h - 2, border, 1.0)
+        blend_color(mut canvas, bx, h - 1, border, 1.0)
+    }
+    for by in 0..h {
+        blend_color(mut canvas, 0, by, border, 1.0)
+        blend_color(mut canvas, 1, by, border, 1.0)
+        blend_color(mut canvas, w - 2, by, border, 1.0)
+        blend_color(mut canvas, w - 1, by, border, 1.0)
+    }
+    canvas
+}
+
+fn fill_round_rect(
+    mut canvas: svg.Canvas,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    radius: f64,
+    top: Color,
+    bottom: Color,
+    opacity: f64,
+) {
+    if x1 <= x0 || y1 <= y0 {
+        return
+    }
+    let iw = canvas.width.to_i64()
+    let ih = canvas.height.to_i64()
+    let min_x = std.num.max(0i64, (std.f64.floor(x0) - 1.0).to_i64())
+    let max_x = std.num.min(iw - 1i64, (std.f64.ceil(x1) + 1.0).to_i64())
+    let min_y = std.num.max(0i64, (std.f64.floor(y0) - 1.0).to_i64())
+    let max_y = std.num.min(ih - 1i64, (std.f64.ceil(y1) + 1.0).to_i64())
+    let cx = (x0 + x1) * 0.5
+    let cy = (y0 + y1) * 0.5
+    let hw = (x1 - x0) * 0.5
+    let hh = (y1 - y0) * 0.5
+    let rad = std.f64.min(radius, std.f64.min(hw, hh))
+    let iy = min_y
+    while iy <= max_y {
+        let py = iy.to_f64() + 0.5
+        let ix = min_x
+        while ix <= max_x {
+            let px = ix.to_f64() + 0.5
+            let qx = std.f64.abs(px - cx) - (hw - rad)
+            let qy = std.f64.abs(py - cy) - (hh - rad)
+            let ox = std.f64.max(qx, 0.0)
+            let oy = std.f64.max(qy, 0.0)
+            let dist = std.f64.sqrt(ox * ox + oy * oy) + std.f64.min(std.f64.max(qx, qy), 0.0) - rad
+            let cov = std.f64.clamp(0.5 - dist, 0.0, 1.0)
+            if cov > 0.0 {
+                let t = std.f64.clamp((py - y0) / (y1 - y0), 0.0, 1.0)
+                let c = mix(top, bottom, t)
+                blend_color(mut canvas, ix.to_u64(), iy.to_u64(), c, opacity * cov)
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+}
+
+fn draw_pill(
+    mut canvas: svg.Canvas,
+    mut scratch: svg.RasterScratch,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    face: text.font.Face,
+    content: str,
+    size: f64,
+) fails { WidgetError } {
+    let radius = (y1 - y0) * 0.5
+    let border = pill_border()
+    fill_round_rect(mut canvas, x0, y0, x1, y1, radius, border, border, 1.0)
+    let fill = pill_fill()
+    fill_round_rect(mut canvas, x0 + 2.0, y0 + 2.0, x1 - 2.0, y1 - 2.0, radius - 2.0, fill, fill, 1.0)
+    let cx = (x0 + x1) * 0.5
+    let baseline = (y0 + y1) * 0.5 + size * 0.35
+    draw_text_center(mut canvas, mut scratch, face, content, cx, baseline, size, pill_text(), 0.0)?
+}
+
+fn draw_card(
+    mut canvas: svg.Canvas,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    radius: f64,
+) {
+    let border = Color { r: 255, g: 255, b: 255, a: 28 }
+    fill_round_rect(mut canvas, x0, y0, x1, y1, radius, border, border, 1.0)
+    fill_round_rect(mut canvas, x0 + 2.0, y0 + 2.0, x1 - 2.0, y1 - 2.0, radius - 2.0, card_top(), card_bottom(), 1.0)
+}
+
+struct GlyphSink {
+    path: svg.PathBuf
+    scale: f64
+    ox: f64
+    oy: f64
+}
+
+impl text.font.OutlineSink for GlyphSink {
+    fn move_to(mut sink: GlyphSink, x: f32, y: f32) {
+        sink.path.cmds.push(svg.PathCmd.Move {
+            x: sink.ox + x.to_f64() * sink.scale,
+            y: sink.oy - y.to_f64() * sink.scale,
+        })
+    }
+    fn line_to(mut sink: GlyphSink, x: f32, y: f32) {
+        sink.path.cmds.push(svg.PathCmd.Line {
+            x: sink.ox + x.to_f64() * sink.scale,
+            y: sink.oy - y.to_f64() * sink.scale,
+        })
+    }
+    fn quad_to(mut sink: GlyphSink, cx: f32, cy: f32, x: f32, y: f32) {
+        sink.path.cmds.push(svg.PathCmd.Quad {
+            cx: sink.ox + cx.to_f64() * sink.scale,
+            cy: sink.oy - cy.to_f64() * sink.scale,
+            x: sink.ox + x.to_f64() * sink.scale,
+            y: sink.oy - y.to_f64() * sink.scale,
+        })
+    }
+    fn cubic_to(mut sink: GlyphSink, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        sink.path.cmds.push(svg.PathCmd.Cubic {
+            c1x: sink.ox + c1x.to_f64() * sink.scale,
+            c1y: sink.oy - c1y.to_f64() * sink.scale,
+            c2x: sink.ox + c2x.to_f64() * sink.scale,
+            c2y: sink.oy - c2y.to_f64() * sink.scale,
+            x: sink.ox + x.to_f64() * sink.scale,
+            y: sink.oy - y.to_f64() * sink.scale,
+        })
+    }
+    fn close(mut sink: GlyphSink) {
+        sink.path.cmds.push(svg.PathCmd.Close)
+    }
+}
+
+fn utf8_step(bytes: [u8], at: u64) -> (u32, u64) {
+    let b = bytes[at]
+    if b < 128u8 {
+        return (b.to_u32(), at + 1u64)
+    }
+    if (b & 0xE0u8) == 0xC0u8 && at + 1u64 < bytes.len() {
+        let v = ((b & 0x1Fu8).to_u32() << 6) | (bytes[at + 1u64] & 0x3Fu8).to_u32()
+        return (v, at + 2u64)
+    }
+    if (b & 0xF0u8) == 0xE0u8 && at + 2u64 < bytes.len() {
+        let v = ((b & 0x0Fu8).to_u32() << 12)
+            | ((bytes[at + 1u64] & 0x3Fu8).to_u32() << 6)
+            | (bytes[at + 2u64] & 0x3Fu8).to_u32()
+        return (v, at + 3u64)
+    }
+    if (b & 0xF8u8) == 0xF0u8 && at + 3u64 < bytes.len() {
+        let v = ((b & 0x07u8).to_u32() << 18)
+            | ((bytes[at + 1u64] & 0x3Fu8).to_u32() << 12)
+            | ((bytes[at + 2u64] & 0x3Fu8).to_u32() << 6)
+            | (bytes[at + 3u64] & 0x3Fu8).to_u32()
+        return (v, at + 4u64)
+    }
+    (63u32, at + 1u64)
+}
+
+fn text_width(face: text.font.Face, content: str, size: f64, tracking: f64) -> f64 {
+    let metrics = text.font.Face.metrics(face)
+    let scale = size / metrics.units_per_em.to_f64()
+    let bytes: [u8] = content
+    let i: u64 = 0
+    let width = 0.0
+    while i < bytes.len() {
+        let (scalar, next) = utf8_step(bytes, i)
+        i = next
+        match text.font.Face.glyph_id(face, scalar, Option.None) {
+            .Some(glyph) => {
+                width += text.font.Face.advance_width(face, glyph).to_f64() * scale + tracking
+            },
+            .None => { width += size * 0.3 + tracking },
+        }
+    }
+    width
+}
+
+fn draw_text(
+    mut canvas: svg.Canvas,
+    mut scratch: svg.RasterScratch,
+    face: text.font.Face,
+    content: str,
+    x: f64,
+    baseline: f64,
+    size: f64,
+    color: Color,
+    tracking: f64,
+) fails { WidgetError } {
+    let metrics = text.font.Face.metrics(face)
+    let scale = size / metrics.units_per_em.to_f64()
+    let bytes: [u8] = content
+    let packed = svg.pack_premul_rgba(svg.rgba(color.r, color.g, color.b, color.a))
+    let pen = x
+    let scratch_font = text.font.Scratch.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let (scalar, next) = utf8_step(bytes, i)
+        i = next
+        match text.font.Face.glyph_id(face, scalar, Option.None) {
+            .Some(glyph) => {
+                let sink = GlyphSink {
+                    path: svg.PathBuf { cmds: Vec.new<svg.PathCmd>() },
+                    scale: scale,
+                    ox: pen,
+                    oy: baseline,
+                }
+                let res: Result<(), text.font.Error> = try text.font.Face.outline_into(face, glyph, mut scratch_font, mut sink)
+                match res {
+                    .Ok(_) => {
+                        svg.raster_fill_solid(mut canvas, sink.path, svg.tf_identity(), svg.FillRule.NonZero, packed, mut scratch)
+                        pen += text.font.Face.advance_width(face, glyph).to_f64() * scale + tracking
+                    },
+                    .Err(err) => fail widget_err("font outline failed: ${text.font.Error.message(err)}"),
+                }
+            },
+            .None => { pen += size * 0.3 + tracking },
+        }
+    }
+}
+
+fn draw_text_center(
+    mut canvas: svg.Canvas,
+    mut scratch: svg.RasterScratch,
+    face: text.font.Face,
+    content: str,
+    cx: f64,
+    baseline: f64,
+    size: f64,
+    color: Color,
+    tracking: f64,
+) fails { WidgetError } {
+    let width = text_width(face, content, size, tracking)
+    draw_text(mut canvas, mut scratch, face, content, cx - width * 0.5, baseline, size, color, tracking)?
+}
+
+fn draw_text_right(
+    mut canvas: svg.Canvas,
+    mut scratch: svg.RasterScratch,
+    face: text.font.Face,
+    content: str,
+    right: f64,
+    baseline: f64,
+    size: f64,
+    color: Color,
+    tracking: f64,
+) fails { WidgetError } {
+    let width = text_width(face, content, size, tracking)
+    draw_text(mut canvas, mut scratch, face, content, right - width, baseline, size, color, tracking)?
+}
+
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match res {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+}
+
+
+fn load_face(font_bytes: [u8], index: u32, path: str) -> text.font.Face fails { WidgetError } {
+    let res: Result<text.font.Face, text.font.Error> = try text.font.Face.from_bytes(font_bytes, index)
+    match res {
+        .Ok(face) => face,
+        .Err(err) => fail widget_err("cannot load font $path: ${text.font.Error.message(err)}"),
+    }
+}
+
+
+fn choose_regular_font() -> str needs { std.sys.Fs } fails { WidgetError } {
+    let candidates = [
+        "/System/Library/Fonts/Avenir Next.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/Library/Fonts/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ]
+    for path in candidates {
+        if path_exists(path) {
+            return path.clone()
+        }
+    }
+    fail widget_err("needs a TrueType font: Avenir Next, DejaVu Sans, Liberation Sans, Arial, or Helvetica")
+}
+
+fn choose_bold_font() -> str needs { std.sys.Fs } fails { WidgetError } {
+    let bold_candidates = [
+        "/System/Library/Fonts/Avenir Next.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/Library/Fonts/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    ]
+    for path in bold_candidates {
+        if path_exists(path) {
+            return path.clone()
+        }
+    }
+    choose_regular_font()?
+}
+
+fn is_avenir_path(path: str) -> bool {
+    path.ends_with("Avenir Next.ttc")
+}
+
+struct FontSet {
+    heavy: text.font.Face
+    demi: text.font.Face
+    medium: text.font.Face
+    regular: text.font.Face
+}
+
+fn read_font_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { WidgetError } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match read_res {
+        .Ok(value) => value,
+        .Err(_) => fail widget_err("cannot read font $path"),
+    }
+}
+
+fn save_canvas(canvas: svg.Canvas, path: str) needs { std.sys.Fs } fails { WidgetError } {
+    let w = canvas.width
+    let h = canvas.height
+    let rgba = Vec.new<u8>()
+    svg.canvas_to_rgba8(canvas, mut rgba)
+    let ppm = Vec.new<u8>()
+    let header = "P6\n${w} ${h}\n255\n"
+    let header_bytes: [u8] = header
+    ppm.push_bytes(header_bytes)
+    let p: u64 = 0
+    while p < rgba.len() {
+        ppm.push_byte(rgba[p])
+        ppm.push_byte(rgba[p + 1u64])
+        ppm.push_byte(rgba[p + 2u64])
+        p += 4u64
+    }
+    let img_res: Result<image.Image, image.Error> = try image.decode(ppm.view_of(), image.Caps.default())
+    let img = match img_res {
+        .Ok(value) => value,
+        .Err(err) => fail widget_err("cannot read rendered pixels: ${err}"),
+    }
+    let png_res: Result<Vec<u8>, image.Error> = try image.png_encode(img)
+    let png = match png_res {
+        .Ok(value) => value,
+        .Err(err) => fail widget_err("cannot encode PNG: ${err}"),
+    }
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, png)
+    match write_res {
+        .Ok(_) => {},
+        .Err(_) => fail widget_err("cannot write $path"),
+    }
+}

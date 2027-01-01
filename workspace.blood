@@ -1,5 +1,5 @@
 Workspace {
-    members: ["packages/*"]
+    members: ["packages/*", "benchmarks/widgets"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

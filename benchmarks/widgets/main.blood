@@ -1,0 +1,504 @@
+/// Render the README speed images (PNG) from the measured benchmark result files.
+///
+/// Uses only values from benchmarks/results/bench.json (500 examples) and
+/// benchmarks/results/bench_scale.json (2,000 examples); nothing is invented.
+/// Text is drawn from real font outlines with `text.font`, rasterized with `svg`,
+/// and encoded with the `image` package. Run from the repository root:
+///
+///   blood run assay.bench.widgets.main --release
+namespace assay.bench.widgets
+
+@derive(Copy, std.Json)
+struct Row {
+    concurrency: u64
+    assay_wall_s: f64
+    dspy_wall_s: f64
+    assay_examples_per_s: f64
+    dspy_examples_per_s: f64
+    speedup: f64
+    assay_peak_rss_mb: f64
+    dspy_peak_rss_mb: f64
+}
+
+@derive(std.Json)
+struct RunTimes {
+    assay: Vec<f64>
+    dspy: Vec<f64>
+}
+
+@derive(std.Json)
+struct BenchData {
+    examples: u64
+    hardware: str
+    blood: str
+    python: str
+    dspy: str
+    mock_latency_ms: f64
+    assay_binary_mb: f64
+    assay_cold_start_ms: f64
+    dspy_import_ms: f64
+    summary: Map<str, Row>
+    runs: Map<str, RunTimes>
+}
+
+
+fn pow10(n: u64) -> u64 {
+    let out = 1u64
+    let i: u64 = 0
+    while i < n {
+        out *= 10u64
+        i += 1
+    }
+    out
+}
+
+fn fixed(x: f64, decimals: u64) -> str {
+    let p = pow10(decimals)
+    let scaled = std.f64.round_ties_even(x * p.to_f64()).to_u64()
+    let whole = scaled / p
+    if decimals == 0 {
+        return "${whole}"
+    }
+    let frac = scaled % p
+    let s = "${whole}."
+    let div = p / 10u64
+    while div > 0u64 {
+        let digit = (frac / div) % 10u64
+        s.push("${digit}")
+        div /= 10u64
+    }
+    s
+}
+
+fn commas(n: u64) -> str {
+    if n < 1000u64 {
+        return "${n}"
+    }
+    let parts = Vec.new<str>()
+    let rem = n
+    while rem > 0u64 {
+        let chunk = rem % 1000u64
+        rem /= 1000u64
+        let part = if rem > 0u64 {
+            if chunk < 10u64 {
+                "00${chunk}"
+            } else if chunk < 100u64 {
+                "0${chunk}"
+            } else {
+                "${chunk}"
+            }
+        } else {
+            "${chunk}"
+        }
+        parts.push(part)
+    }
+    let s = ""
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        s.push(parts[i])
+        if i > 0u64 {
+            s.push(",")
+        }
+    }
+    s
+}
+
+fn round_u64(x: f64) -> u64 {
+    std.f64.round_ties_even(x).to_u64()
+}
+
+fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { WidgetError } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes = match res {
+        .Ok(value) => value,
+        .Err(_) => fail widget_err("cannot read $path"),
+    }
+    let text_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+    match text_res {
+        .Ok(value) => value,
+        .Err(_) => fail widget_err("$path is not valid UTF-8"),
+    }
+}
+
+fn decode_bench(path: str) -> BenchData needs { std.sys.Fs } fails { WidgetError } {
+    let raw = read_text_file(path)?
+    let res: Result<BenchData, std.json.Bad> = try std.json.decode<BenchData>(raw)
+    match res {
+        .Ok(data) => data,
+        .Err(err) => fail widget_err("$path is not valid benchmark JSON: ${std.json.Bad.format(err)}"),
+    }
+}
+
+fn validate(data: BenchData, name: str) fails { WidgetError } {
+    if data.examples == 0u64 {
+        fail widget_err("$name: examples must be positive")
+    }
+    if data.summary.is_empty() {
+        fail widget_err("$name: summary is empty")
+    }
+    for row in data.summary.values() {
+        if row.concurrency == 0u64 || row.assay_wall_s <= 0.0 || row.dspy_wall_s <= 0.0
+            || row.assay_examples_per_s <= 0.0 || row.dspy_examples_per_s <= 0.0 {
+            fail widget_err("$name: summary row has invalid values")
+        }
+    }
+    if data.runs.is_empty() {
+        fail widget_err("$name: runs is empty")
+    }
+    let runs = data.runs.values_view()
+    if runs[0].assay.len() == 0u64 {
+        fail widget_err("$name: runs entries need a non-empty assay list")
+    }
+    if data.assay_binary_mb <= 0.0 {
+        fail widget_err("$name: assay_binary_mb must be positive")
+    }
+    if data.assay_cold_start_ms <= 0.0 || data.dspy_import_ms <= 0.0 {
+        fail widget_err("$name: cold-start timings must be positive")
+    }
+}
+
+fn run_reps(data: BenchData) -> u64 {
+    let runs = data.runs.values_view()
+    runs[0].assay.len()
+}
+
+fn sorted_rows(data: BenchData) -> Vec<Row> {
+    let rows = data.summary.values()
+    let n = rows.len()
+    let i: u64 = 1
+    while i < n {
+        let key = rows[i]
+        let j = i
+        while j > 0u64 && rows[j - 1u64].concurrency > key.concurrency {
+            rows[j] = rows[j - 1u64]
+            j -= 1u64
+        }
+        rows[j] = key
+        i += 1
+    }
+    rows
+}
+
+fn dspy_label(data: BenchData) -> str {
+    "DSPy ${data.dspy}"
+}
+
+fn python_version(data: BenchData) -> str {
+    let parts = data.python.split(" ")
+    if parts.len() == 0u64 {
+        return data.python.clone()
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+
+fn hero_image(
+    data: BenchData,
+    fonts: FontSet,
+    out_path: str,
+) needs { std.sys.Fs } fails { WidgetError } {
+    let heavy = fonts.heavy
+    let demi = fonts.demi
+    let medium = fonts.medium
+    let regular = fonts.regular
+    let rows = sorted_rows(data)
+    let headline = rows[rows.len() - 1u64]
+    let concurrency = headline.concurrency
+    let assay = headline.assay_wall_s
+    let dspy = headline.dspy_wall_s
+    let rate = headline.assay_examples_per_s
+    let speedup = headline.speedup
+    let rss = headline.assay_peak_rss_mb
+    let dspy_rss = headline.dspy_peak_rss_mb
+    let binary_mb = data.assay_binary_mb
+    let examples = data.examples
+    let latency = data.mock_latency_ms
+    let dspy_name = dspy_label(data)
+    let reps = run_reps(data)
+
+    let glows = Vec.new<Glow>()
+    glows.push(Glow { cx: 170.0, cy: 170.0, rx: 390.0, ry: 350.0, color: Color { r: 215, g: 32, b: 42, a: 255 }, strength: 0.42 })
+    glows.push(Glow { cx: 1420.0, cy: 95.0, rx: 380.0, ry: 335.0, color: Color { r: 150, g: 24, b: 34, a: 255 }, strength: 0.40 })
+    glows.push(Glow { cx: 1335.0, cy: 520.0, rx: 415.0, ry: 260.0, color: Color { r: 210, g: 70, b: 18, a: 255 }, strength: 0.22 })
+    glows.push(Glow { cx: 775.0, cy: 560.0, rx: 345.0, ry: 200.0, color: Color { r: 160, g: 20, b: 48, a: 255 }, strength: 0.18 })
+    let canvas = make_background(1600u64, 600u64, glows.view_of())
+    let scratch = svg.raster_scratch_new(1600u64, 600u64)
+
+    draw_pill(mut canvas, mut scratch, 72.0, 60.0, 372.0, 106.0, demi, "NATIVE BLOOD · SPEED", 18.0)?
+    draw_text_right(mut canvas, mut scratch, medium, "ASSAY vs $dspy_name", 1528.0, 99.0, 21.0, muted(), 0.0)?
+
+    let red_speed = "${fixed(speedup, 2)}×"
+    draw_text(mut canvas, mut scratch, heavy, red_speed, 68.0, 211.0, 114.0, red_bright(), 0.0)?
+    let red_w = text_width(heavy, red_speed, 114.0, 0.0)
+    draw_text(mut canvas, mut scratch, heavy, "faster", 68.0 + red_w + 24.0, 217.0, 114.0, white(), 0.0)?
+    draw_text(mut canvas, mut scratch, heavy, "than $dspy_name", 74.0, 321.0, 62.0, white(), 0.0)?
+    draw_text(
+        mut canvas, mut scratch, medium,
+        "${commas(examples)} examples · ${concurrency} concurrent workers · ${fixed(latency, 0)} ms mock LLM",
+        76.0, 384.0, 25.0, soft(), 0.0,
+    )?
+    draw_text(
+        mut canvas, mut scratch, regular,
+        "on the local mock-LLM benchmark · XML adapter · no cache · median of ${reps} runs",
+        76.0, 422.0, 20.0, muted(), 0.0,
+    )?
+    draw_text(
+        mut canvas, mut scratch, medium,
+        "${data.hardware} · Blood ${data.blood} · Python ${python_version(data)} / $dspy_name",
+        72.0, 560.0, 17.0, faint(), 0.0,
+    )?
+
+    let card_w = 320.0
+    let card_h = 172.0
+    let gap = 24.0
+    let start_x = 880.0
+    let start_y = 128.0
+    let labels = [
+        "WALL TIME · ${commas(examples)} EXAMPLES",
+        "THROUGHPUT",
+        "PEAK RSS",
+        "NATIVE BINARY",
+    ]
+    let values = [
+        "${fixed(assay, 3)} s",
+        "${commas(round_u64(rate))}",
+        "${fixed(rss, 1)} MB",
+        "${fixed(binary_mb, 2)} MB",
+    ]
+    let subs = [
+        "$dspy_name: ${fixed(dspy, 3)} s",
+        "examples / second · ${concurrency} workers",
+        "$dspy_name: ${fixed(dspy_rss, 1)} MB",
+        "Blood ${data.blood} · no Python runtime",
+    ]
+    let idx: u64 = 0
+    while idx < 4u64 {
+        let col = idx % 2u64
+        let row_idx = idx / 2u64
+        let x0 = start_x + col.to_f64() * (card_w + gap)
+        let y0 = start_y + row_idx.to_f64() * (card_h + gap)
+        draw_card(mut canvas, x0, y0, x0 + card_w, y0 + card_h, 20.0)
+        let accent = red_bright()
+        fill_round_rect(mut canvas, x0 + 24.0, y0 + 27.0, x0 + 30.0, y0 + card_h - 27.0, 3.0, accent, accent, 1.0)
+        draw_text(mut canvas, mut scratch, demi, labels[idx], x0 + 48.0, y0 + 34.0, 13.0, muted(), 0.8)?
+        draw_text(mut canvas, mut scratch, heavy, values[idx], x0 + 46.0, y0 + 90.0, 48.0, white(), 0.0)?
+        draw_text(mut canvas, mut scratch, medium, subs[idx], x0 + 48.0, y0 + 136.0, 17.0, soft(), 0.0)?
+        idx += 1u64
+    }
+    save_canvas(canvas, out_path)?
+}
+
+fn draw_legend(
+    mut canvas: svg.Canvas,
+    mut scratch: svg.RasterScratch,
+    medium: text.font.Face,
+    dspy_name: str,
+) fails { WidgetError } {
+    let legend_font_size = 18.0
+    let assay_w = text_width(medium, "Assay", legend_font_size, 0.0)
+    let dspy_w = text_width(medium, dspy_name, legend_font_size, 0.0)
+    let total = 12.0 + 8.0 + assay_w + 28.0 + 12.0 + 8.0 + dspy_w
+    let legend_x = 1352.0 - 24.0 - total
+    let red = red_bright()
+    fill_round_rect(mut canvas, legend_x, 62.0, legend_x + 12.0, 74.0, 6.0, red, red, 1.0)
+    draw_text(mut canvas, mut scratch, medium, "Assay", legend_x + 20.0, 74.0, legend_font_size, white(), 0.0)?
+    let second_x = legend_x + 20.0 + assay_w + 28.0
+    let amb = amber()
+    fill_round_rect(mut canvas, second_x, 62.0, second_x + 12.0, 74.0, 6.0, amb, amb, 1.0)
+    draw_text(mut canvas, mut scratch, medium, dspy_name, second_x + 20.0, 74.0, legend_font_size, soft(), 0.0)?
+}
+
+fn throughput_chart(
+    data: BenchData,
+    fonts: FontSet,
+    out_path: str,
+) needs { std.sys.Fs } fails { WidgetError } {
+    let demi = fonts.demi
+    let medium = fonts.medium
+    let regular = fonts.regular
+    let rows = sorted_rows(data)
+    let dspy_name = dspy_label(data)
+    let panel_x0 = 48.0
+    let panel_x1 = 1352.0
+    let panel_top = 146.0
+    let panel_height = 174.0
+    let panel_gap = 16.0
+    let height = 146u64 + rows.len() * 174u64 + (rows.len() - 1u64) * 16u64 + 62u64
+    let width = 1400u64
+
+    let glows = Vec.new<Glow>()
+    glows.push(Glow { cx: 150.0, cy: 125.0, rx: 370.0, ry: 305.0, color: Color { r: 205, g: 32, b: 42, a: 255 }, strength: 0.35 })
+    glows.push(Glow { cx: 1350.0, cy: 50.0, rx: 300.0, ry: 310.0, color: Color { r: 150, g: 22, b: 34, a: 255 }, strength: 0.31 })
+    glows.push(Glow { cx: 1265.0, cy: 680.0, rx: 385.0, ry: 300.0, color: Color { r: 210, g: 70, b: 18, a: 255 }, strength: 0.17 })
+    let canvas = make_background(width, height, glows.view_of())
+    let scratch = svg.raster_scratch_new(width, height)
+
+    draw_text(mut canvas, mut scratch, demi, "Throughput: Assay vs $dspy_name", 64.0, 74.0, 35.0, white(), 0.0)?
+    let subtitle = "${commas(data.examples)} examples · ${fixed(data.mock_latency_ms, 0)} ms mock LLM · XML adapter · no cache · median of ${run_reps(data)} runs · ${data.hardware}"
+    draw_text(mut canvas, mut scratch, regular, subtitle, 64.0, 115.0, 18.0, muted(), 0.0)?
+    draw_legend(mut canvas, mut scratch, medium, dspy_name)?
+
+    let max_rate = 0.0
+    for row in rows {
+        max_rate = std.f64.max(max_rate, std.f64.max(row.assay_examples_per_s, row.dspy_examples_per_s))
+    }
+    let max_tick_f = std.f64.max(1000.0, std.f64.ceil(max_rate / 1000.0) * 1000.0)
+    let max_tick = max_tick_f.to_u64()
+    let bar_x = 240.0
+    let bar_max_w = 560.0
+    let value_x = bar_x + bar_max_w + 30.0
+
+    let idx: u64 = 0
+    while idx < rows.len() {
+        let row = rows[idx]
+        let top = panel_top + idx.to_f64() * (panel_height + panel_gap)
+        draw_card(mut canvas, panel_x0, top, panel_x1, top + panel_height, 18.0)
+        draw_text(mut canvas, mut scratch, demi, "Concurrency ${row.concurrency}", panel_x0 + 28.0, top + 32.0, 23.0, white(), 0.0)?
+        let pill_content = "${fixed(row.speedup, 2)}× faster"
+        let pill_w = text_width(demi, pill_content, 18.0, 0.0) + 40.0
+        draw_pill(mut canvas, mut scratch, panel_x1 - 26.0 - pill_w, top + 12.0, panel_x1 - 26.0, top + 48.0, demi, pill_content, 18.0)?
+
+        let bars_top = top + 58.0
+        let bars_bottom = top + panel_height - 16.0
+        let tick: u64 = 1000u64
+        while tick < max_tick {
+            let tx = bar_x + (bar_max_w * tick.to_f64() / max_tick.to_f64())
+            let iy = bars_top + 2.0
+            while iy < bars_bottom - 2.0 {
+                blend_color(mut canvas, tx.to_u64(), iy.to_u64(), Color { r: 66, g: 30, b: 37, a: 255 }, 0.85)
+                iy += 1.0
+            }
+            tick += 1000u64
+        }
+
+        let line_idx: u64 = 0
+        while line_idx < 2u64 {
+            let by = bars_top + line_idx.to_f64() * 50.0
+            let bh = 40.0
+            let is_assay = line_idx == 0u64
+            let rate = if is_assay { row.assay_examples_per_s } else { row.dspy_examples_per_s }
+            let wall = if is_assay { row.assay_wall_s } else { row.dspy_wall_s }
+            let name = if is_assay { "Assay" } else { dspy_name }
+            let top_col = if is_assay { red_bright() } else { amber() }
+            let bottom_col = if is_assay { red_dark() } else { amber_dark() }
+            let text_col = if is_assay { white() } else { soft() }
+            let bw = std.f64.max(6.0, round_u64(bar_max_w * rate / max_tick.to_f64()).to_f64())
+            fill_round_rect(mut canvas, bar_x, by, bar_x + bw, by + bh, 10.0, top_col, bottom_col, 1.0)
+            draw_text(mut canvas, mut scratch, medium, name, panel_x0 + 28.0, by + 27.0, 19.0, if is_assay { white() } else { soft() }, 0.0)?
+            draw_text(mut canvas, mut scratch, demi, "${commas(round_u64(rate))} examples/s", value_x, by + 27.0, 19.0, text_col, 0.0)?
+            draw_text_right(mut canvas, mut scratch, medium, "${fixed(wall, 3)} s", panel_x1 - 28.0, by + 26.0, 16.0, muted(), 0.0)?
+            line_idx += 1u64
+        }
+        idx += 1u64
+    }
+    let footer = "Measured on ${data.hardware} · Blood ${data.blood} · Python ${python_version(data)} / $dspy_name · local mock LLM benchmark"
+    draw_text(mut canvas, mut scratch, regular, footer, 64.0, height.to_f64() - 26.0, 15.0, faint(), 0.0)?
+    save_canvas(canvas, out_path)?
+}
+
+fn cold_chart(
+    data: BenchData,
+    fonts: FontSet,
+    out_path: str,
+) needs { std.sys.Fs } fails { WidgetError } {
+    let demi = fonts.demi
+    let medium = fonts.medium
+    let regular = fonts.regular
+    let assay_ms = data.assay_cold_start_ms
+    let dspy_ms = data.dspy_import_ms
+    let dspy_name = dspy_label(data)
+    let width = 1400u64
+    let height = 446u64
+    let glows = Vec.new<Glow>()
+    glows.push(Glow { cx: 150.0, cy: 110.0, rx: 350.0, ry: 270.0, color: Color { r: 205, g: 32, b: 42, a: 255 }, strength: 0.31 })
+    glows.push(Glow { cx: 1335.0, cy: 80.0, rx: 305.0, ry: 280.0, color: Color { r: 150, g: 22, b: 34, a: 255 }, strength: 0.28 })
+    let canvas = make_background(width, height, glows.view_of())
+    let scratch = svg.raster_scratch_new(width, height)
+
+    draw_text(mut canvas, mut scratch, demi, "Cold start: Assay binary vs Python import dspy", 64.0, 73.0, 33.0, white(), 0.0)?
+    draw_text(mut canvas, mut scratch, regular, "Median time to launch the Assay binary (--version) vs import $dspy_name", 64.0, 113.0, 18.0, muted(), 0.0)?
+    draw_card(mut canvas, 48.0, 144.0, 1352.0, 374.0, 18.0)
+    let speed = dspy_ms / assay_ms
+    let pill_content = "${fixed(speed, 1)}× faster start"
+    let pill_w = text_width(demi, pill_content, 18.0, 0.0) + 40.0
+    draw_pill(mut canvas, mut scratch, 1326.0 - pill_w, 160.0, 1326.0, 196.0, demi, pill_content, 18.0)?
+    let max_ms = std.f64.max(assay_ms, dspy_ms)
+    let max_tick_f = std.f64.max(10.0, std.f64.ceil(max_ms / 10.0) * 10.0)
+    let bar_x = 262.0
+    let bar_max_w = 700.0
+    let idx: u64 = 0
+    while idx < 2u64 {
+        let by = 218.0 + idx.to_f64() * 68.0
+        let bh = 44.0
+        let is_assay = idx == 0u64
+        let ms = if is_assay { assay_ms } else { dspy_ms }
+        let top_col = if is_assay { red_bright() } else { amber() }
+        let bottom_col = if is_assay { red_dark() } else { amber_dark() }
+        let text_col = if is_assay { white() } else { soft() }
+        let bw = std.f64.max(6.0, round_u64(bar_max_w * ms / max_tick_f).to_f64())
+        fill_round_rect(mut canvas, bar_x, by, bar_x + bw, by + bh, 10.0, top_col, bottom_col, 1.0)
+        let name = if is_assay { "Assay binary" } else { "DSPy import" }
+        draw_text(mut canvas, mut scratch, medium, name, 76.0, by + 29.0, 21.0, if is_assay { white() } else { soft() }, 0.0)?
+        draw_text(mut canvas, mut scratch, demi, "${fixed(ms, 1)} ms", bar_x + bw + 16.0, by + 29.0, 22.0, text_col, 0.0)?
+        idx += 1u64
+    }
+    draw_text(mut canvas, mut scratch, regular, "Startup only; excludes the evaluation · ${data.hardware} · median launch/import time", 64.0, height.to_f64() - 24.0, 15.0, faint(), 0.0)?
+    save_canvas(canvas, out_path)?
+}
+
+fn run() needs { std.sys.Fs } fails { WidgetError } {
+    let bench = decode_bench("benchmarks/results/bench.json")?
+    let scale = decode_bench("benchmarks/results/bench_scale.json")?
+    validate(bench, "bench.json")?
+    validate(scale, "bench_scale.json")?
+
+    let regular_path = choose_regular_font()?
+    let bold_path = choose_bold_font()?
+    let regular_bytes = read_font_bytes(regular_path)?
+    let bold_bytes = read_font_bytes(bold_path)?
+    let fonts = if is_avenir_path(regular_path) {
+        FontSet {
+            heavy: load_face(regular_bytes.view_of(), 8u32, regular_path)?,
+            demi: load_face(regular_bytes.view_of(), 2u32, regular_path)?,
+            medium: load_face(regular_bytes.view_of(), 5u32, regular_path)?,
+            regular: load_face(regular_bytes.view_of(), 7u32, regular_path)?,
+        }
+    } else {
+        FontSet {
+            heavy: load_face(bold_bytes.view_of(), 0u32, bold_path)?,
+            demi: load_face(bold_bytes.view_of(), 0u32, bold_path)?,
+            medium: load_face(regular_bytes.view_of(), 0u32, regular_path)?,
+            regular: load_face(regular_bytes.view_of(), 0u32, regular_path)?,
+        }
+    }
+
+    let dir_res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all("docs/widgets")
+    match dir_res {
+        .Ok(_) => {},
+        .Err(_) => fail widget_err("cannot create docs/widgets"),
+    }
+    hero_image(scale, fonts, "docs/speed-hero.png")?
+    throughput_chart(bench, fonts, "docs/widgets/throughput.png")?
+    throughput_chart(scale, fonts, "docs/widgets/scale.png")?
+    cold_chart(bench, fonts, "docs/widgets/cold-start.png")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let res: Result<(), WidgetError> = try run()
+        match res {
+            .Ok(_) => {
+                let out_res: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out("wrote docs/speed-hero.png, docs/widgets/throughput.png, docs/widgets/scale.png, docs/widgets/cold-start.png\n")
+                match out_res {
+                    .Ok(_) => 0u8,
+                    .Err(_) => 0u8,
+                }
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("assay.bench.widgets: ${err.message}")
+                1u8
+            },
+        }
+    }
+}

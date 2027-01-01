@@ -160,8 +160,9 @@ may change without notice.
   measurements.
 - README now leads with the measured speed selling point and generated dark-theme PNG images:
   `docs/speed-hero.png` and `docs/widgets/{throughput,scale,cold-start}.png`.
-  `benchmarks/make_widgets.py` renders them from `bench.json` and `bench_scale.json` (replacing
-  the plain SVG charts).
+  `benchmarks/widgets` (`assay.bench.widgets`) renders them from `bench.json` and
+  `bench_scale.json` with Blood's `image`, `text.font`, and `svg` packages, replacing the Python
+  Pillow script and the plain SVG charts.
 
 ### Not yet available
 

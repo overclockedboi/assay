@@ -50,8 +50,8 @@ DSPy facts (dspy 3.5.1, released 2026-12-18):
 
 ```text
 assay/
-├── workspace.blood              # members: ["packages/*"], toolchain: "0.0.28", grants for http's transitive deps
-├── package.lock                 # locked bsqlite, csv, html, http, regex, schedule, tls, tls.io, toml
+├── workspace.blood              # members: ["packages/*", "benchmarks/widgets"], toolchain: "0.0.28", grants for http's transitive deps
+├── package.lock                 # locked bsqlite, color, csv, html, http, image, regex, schedule, svg, text.font, tls, tls.io, toml, xml
 ├── packages/
 │   ├── assay-core/              # IMPLEMENTED
 │   ├── assay-metrics/           # IMPLEMENTED
@@ -60,7 +60,7 @@ assay/
 │   ├── assay-cli/               # IMPLEMENTED (offline-tested commands + loopback benchmark entry)
 │   └── assay-ffi/               # planned
 ├── python/assay_opt/            # planned ctypes wrapper
-├── benchmarks/                  # local mock-server benchmarks (500 and 2,000 examples)
+├── benchmarks/                  # local mock-server benchmarks (500 and 2,000 examples), widgets/ Blood chart generator
 ├── examples/                    # IMPLEMENTED ticket-router, json-extractor, math-cot + verify.py
 ├── README.md
 ├── SKILL.md                     # IMPLEMENTED coding-agent guide
