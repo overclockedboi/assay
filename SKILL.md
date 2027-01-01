@@ -30,7 +30,7 @@ From the repository root:
 
 ```sh
 blood check
-blood test          # 54 tests, all offline
+blood test          # 61 tests, all offline
 blood lint          # exits 0; advice-level findings remain, no warnings
 blood build assay.cli.main -o assay
 blood build assay.cli.bench.main --opt 3 --lto thin -o /tmp/assay-bench-bin   # loopback benchmark entry
@@ -44,7 +44,7 @@ into the default entry.
 
 ## Repository map
 
-- `packages/assay-core`: pure types, XML/Chat/JSON adapters, `Predict`, `ChainOfThought`,
+- `packages/assay-core`: pure types, XML/Chat/JSON/JSON Schema adapters, `Predict`, `ChainOfThought`,
   `ReAct`, pipelines, `assay.toml` parser, JSONL/CSV datasets, compiled JSON, DSPy state codec.
 - `packages/assay-metrics`: pure metrics, LLM judge, exec metric, metric spec parser.
 - `packages/assay-lm`: provider codecs, rate limiter/backoff/pricing/cache keys, SQLite cache
@@ -103,7 +103,7 @@ lookup. The normal CLI requires HTTPS; Blood TLS is pre-alpha and unaudited.
 ```toml
 [program]
 name = "ticket-router"
-adapter = "xml"                  # xml, chat, or json
+adapter = "xml"                  # xml, chat, json, or json_schema
 
 [lm]
 provider = "openai"              # openai, anthropic, or gemini
@@ -114,6 +114,7 @@ max_concurrency = 8
 rpm_limit = 0
 tpm_limit = 0
 cache_db = ".assay/cache.sqlite"
+parse_retries = 1                # retries after parse errors, 0-8 (default 1)
 
 [[modules]]
 id = "classify"
@@ -136,7 +137,16 @@ outputs = [
 
 Field types: `string`/`str`, `int`/`integer`, `float`/`number`, `bool`/`boolean`,
 `list`/`array`, `json`/`object`, and `enum(a,b,...)`. A module must declare at least one
-output. `chain_of_thought` adds an optional `reasoning` output before declared outputs. ReAct
+output. The `json_schema` adapter attaches a JSON Schema built from the module outputs and
+uses each provider's native structured-output request fields (OpenAI-compatible
+`response_format`, Anthropic `output_config.format`, Gemini `responseJsonSchema`). Native
+schema fields are sent only when every output is a scalar or enum; `list` and `json` outputs
+stay prompt-based JSON because they are untyped. OpenAI `strict` is on only when every output
+is a required scalar or enum. `parse_retries` in `[lm]` retries a failed parse with the error
+and requested fields in a follow-up user message; JSON parsing also accepts stringly typed
+values (`"42"`, `"yes"`, `"[1,2]"`).
+
+`chain_of_thought` adds an optional `reasoning` output before declared outputs. ReAct
 modules accept `tools` entries (`name`, `description`, `kind`, and command details); the CLI
 provides `ToolRunner.Disabled`, so tool execution is not enabled by the default binary.
 

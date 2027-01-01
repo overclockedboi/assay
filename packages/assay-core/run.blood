@@ -48,6 +48,8 @@ pub fn build_messages(
 }
 
 /// Run one signature step and return typed outputs plus a full trace.
+/// On a parse error, retries up to `lm.parse_retries` times with the error as
+/// feedback so weaker or local models can correct their output format.
 pub fn predict(
     sig: Signature,
     instruction: str,
@@ -57,60 +59,93 @@ pub fn predict(
     lm: LmConfig,
     module_id: str,
 ) -> Prediction needs { LmClient } fails { LmError } {
-    let msgs = build_messages(sig.clone(), instruction, demos.clone(), inputs.clone(), kind)?
-    let req = LmRequest {
-        provider: lm.provider.clone(),
-        model: lm.model.clone(),
-        messages: msgs.clone(),
-        temperature: lm.temperature,
-        max_tokens: 1024,
-        seed: Option.None,
+    let msgs = build_messages(sig.clone(), instruction.clone(), demos.clone(), inputs.clone(), kind)?
+    let schema: Option<str> = match kind {
+        .JsonSchema => if signature_schema_native(sig.clone()) {
+            .Some(signature_schema_text(sig.clone()))
+        } else {
+            Option.None
+        },
+        _ => Option.None,
     }
-    let t0 = std.perf.now_ns()
-    let resp = LmClient.complete(req)?
-    let t1 = std.perf.now_ns()
-    let elapsed = (t1.to_f64() - t0.to_f64()) / 1_000_000.0
-    let outputs = Map.new<str, std.json.Value>()
+    let strict = match kind {
+        .JsonSchema => signature_schema_strict(sig.clone()),
+        _ => false,
+    }
+    let max_retries = std.num.min(lm.parse_retries, 8)
+    let total_usage = zero_usage()
+    let final_outputs = Map.new<str, std.json.Value>()
     let parse_ok = true
     let parse_error = ""
-    let parsed = parse_response(sig.clone(), resp.text.clone(), kind)
-    let final_outputs = match parsed {
-        .Ok(m) => {
-            let _ = outputs
-            m
-        },
-        .Err(e) => {
-            parse_ok = false
-            parse_error = e.message.clone()
-            let _ = e
-            Map.new<str, std.json.Value>()
-        },
-    }
-    let usage = Usage {
-        prompt_tokens: resp.usage.prompt_tokens,
-        completion_tokens: resp.usage.completion_tokens,
-        cached_tokens: resp.usage.cached_tokens,
-        latency_ms: elapsed,
-        cost_usd: resp.usage.cost_usd,
+    let last_text = ""
+    let attempts: u64 = 0
+    loop {
+        let req = LmRequest {
+            provider: lm.provider.clone(),
+            model: lm.model.clone(),
+            messages: msgs.clone(),
+            temperature: lm.temperature,
+            max_tokens: 1024,
+            seed: Option.None,
+            response_schema: schema.clone(),
+            response_strict: strict,
+        }
+        let t0 = std.perf.now_ns()
+        let resp = LmClient.complete(req)?
+        let t1 = std.perf.now_ns()
+        let elapsed = (t1.to_f64() - t0.to_f64()) / 1_000_000.0
+        let step_usage = Usage {
+            prompt_tokens: resp.usage.prompt_tokens,
+            completion_tokens: resp.usage.completion_tokens,
+            cached_tokens: resp.usage.cached_tokens,
+            latency_ms: elapsed,
+            cost_usd: resp.usage.cost_usd,
+        }
+        total_usage = add_usage(total_usage, step_usage)
+        last_text = resp.text.clone()
+        match parse_response(sig.clone(), resp.text.clone(), kind) {
+            .Ok(m) => {
+                parse_ok = true
+                parse_error = ""
+                final_outputs.clear()
+                for k in m.keys_view() {
+                    match m.get_view(k) {
+                        .Some(v) => final_outputs.insert(k.clone(), v.to_owned()),
+                        .None => {},
+                    }
+                }
+                break
+            },
+            .Err(e) => {
+                parse_ok = false
+                parse_error = e.message.clone()
+                if attempts >= max_retries {
+                    break
+                }
+                msgs.push(Message { role: "assistant", content: resp.text.clone() })
+                msgs.push(Message { role: "user", content: repair_instruction(sig.clone(), kind, e.message.clone()) })
+                attempts += 1
+            },
+        }
     }
     let trace = StepTrace {
         module_id: module_id.clone(),
         signature: sig.name.clone(),
         instruction: instruction.clone(),
         rendered_messages: msgs,
-        raw_response: resp.text.clone(),
+        raw_response: last_text.clone(),
         parsed_fields: clone_values(final_outputs.clone()),
         parse_ok: parse_ok,
         parse_error: parse_error.clone(),
         tool_calls: Vec.new<str>(),
-        usage: usage,
+        usage: total_usage,
     }
     Prediction {
         outputs: final_outputs,
-        raw: resp.text.clone(),
+        raw: last_text.clone(),
         parse_ok: parse_ok,
         parse_error: parse_error,
-        usage: usage,
+        usage: total_usage,
         trace: trace,
     }
 }

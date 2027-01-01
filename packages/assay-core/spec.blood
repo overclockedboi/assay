@@ -211,6 +211,7 @@ fn parse_lm(v: toml.Value) -> LmConfig {
     let rpm = get_int(v.clone(), "rpm_limit") ?? 0
     let tpm = get_int(v.clone(), "tpm_limit") ?? 0
     let conc = get_int(v.clone(), "max_concurrency") ?? 64
+    let retries = get_int(v.clone(), "parse_retries") ?? 1
     let provider = str_or(v.clone(), "provider", "openai")
     let key_env = get_str(v.clone(), "api_key_env") ?? match provider {
         "anthropic" => "ANTHROPIC_API_KEY",
@@ -227,6 +228,7 @@ fn parse_lm(v: toml.Value) -> LmConfig {
         tpm_limit: if tpm < 0 { 0 } else { tpm.to_u64() },
         cache_db: str_or(v.clone(), "cache_db", ".assay/cache.sqlite"),
         api_key_env: key_env,
+        parse_retries: if retries < 0 { 0 } else if retries > 8 { 8 } else { retries.to_u64() },
     }
 }
 

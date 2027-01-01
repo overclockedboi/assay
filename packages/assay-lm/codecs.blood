@@ -135,6 +135,25 @@ fn has_non_system(req: assay.core.LmRequest) -> bool {
     false
 }
 
+fn request_schema(req: assay.core.LmRequest) -> Option<std.json.Value> fails { assay.core.LmError } {
+    match req.response_schema.clone() {
+        .Some(raw) => {
+            if raw.trim().is_empty() {
+                Option.None
+            } else {
+                let parsed = try { std.json.Value.parse(raw.clone())? } catch {
+                    std.json.Bad { .. } => fail parse_err("response_schema is not valid JSON"),
+                }
+                if !parsed.is_object() {
+                    fail parse_err("response_schema must be a JSON object")
+                }
+                .Some(parsed)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
 /// Encode a provider-neutral request as the provider's JSON request body.
 pub fn encode_request_body(provider: str, req: assay.core.LmRequest) -> str fails { assay.core.LmError } {
     let p = canonical_provider(provider)?
@@ -146,6 +165,7 @@ pub fn encode_request_body(provider: str, req: assay.core.LmRequest) -> str fail
     }
     let root = std.json.object()
     root.push("model", jstr(req.model.trim().clone()))
+    let schema = request_schema(req.clone())?
     if p == "openai" {
         root.push("messages", openai_messages(req.clone()))
         root.push("temperature", std.json.Value.from_f64(req.temperature))
@@ -154,6 +174,19 @@ pub fn encode_request_body(provider: str, req: assay.core.LmRequest) -> str fail
         }
         match req.seed {
             .Some(s) => root.push("seed", std.json.Value.from_u64(s)),
+            .None => {},
+        }
+        match schema.clone() {
+            .Some(s) => {
+                let rf = std.json.object()
+                rf.push("type", jstr("json_schema"))
+                let js = std.json.object()
+                js.push("name", jstr("assay_response"))
+                js.push("strict", std.json.Value.Bool { value: req.response_strict })
+                js.push("schema", s)
+                rf.push("json_schema", js.finish())
+                root.push("response_format", rf.finish())
+            },
             .None => {},
         }
     } else if p == "anthropic" {
@@ -179,6 +212,17 @@ pub fn encode_request_body(provider: str, req: assay.core.LmRequest) -> str fail
             arr.push(o.finish())
         }
         root.push("messages", jlist(arr))
+        match schema.clone() {
+            .Some(s) => {
+                let oc = std.json.object()
+                let fmt = std.json.object()
+                fmt.push("type", jstr("json_schema"))
+                fmt.push("schema", s)
+                oc.push("format", fmt.finish())
+                root.push("output_config", oc.finish())
+            },
+            .None => {},
+        }
     } else {
         let system = joined_role_text(req.clone(), "system")
         if !system.is_empty() {
@@ -216,6 +260,13 @@ pub fn encode_request_body(provider: str, req: assay.core.LmRequest) -> str fail
         }
         match req.seed {
             .Some(s) => gen.push("seed", std.json.Value.from_u64(s)),
+            .None => {},
+        }
+        match schema.clone() {
+            .Some(s) => {
+                gen.push("responseMimeType", jstr("application/json"))
+                gen.push("responseJsonSchema", s)
+            },
             .None => {},
         }
         root.push("generationConfig", gen.finish())

@@ -82,17 +82,28 @@ Implemented and tested in `packages/assay-core`:
 
 - Types and effects: signatures, fields, examples, demos, messages, usage, LM errors, traces,
   compiled state, tool specs, `LmClient`, and `ToolRunner`.
-- Adapters: XML (default), Chat, JSON; tolerant parsing; structured `ParseError`.
+- Adapters: XML (default), Chat, JSON, JSON Schema; tolerant parsing; structured `ParseError`.
 - Modules: `Predict`, `ChainOfThought`, basic `ReAct` loop, sequential `Pipeline` with
   `module.field` bindings.
 - `assay.toml` parsing with `pkg/toml`; JSONL and CSV dataset loading; deterministic split.
 - Compiled program JSON and DSPy 3.5 state-only JSON export/import.
-- 10 deterministic tests, all passing, with mock `LmClient` layers and no network. Tests cover
-  the adapters, spec parsing (including tools and `reflection_lm`), datasets, codec, a two-module
-  pipeline, and a ReAct tool call followed by a final answer.
+- 15 deterministic tests, all passing, with mock `LmClient` layers and no network. Tests cover
+  the adapters, spec parsing (including tools, `reflection_lm`, `json_schema`, and
+  `parse_retries`), datasets, codec, JSON Schema output, coercion, repair retries and
+  exhaustion, schema-bearing `predict`, a two-module pipeline, and a ReAct tool call followed
+  by a final answer.
+- Post-0.1.0 additions: `json_schema` adapter with native structured outputs for
+  OpenAI-compatible, Anthropic, and Gemini requests (sent when every output is a scalar or
+  enum; `list` and `json` outputs stay prompt-based JSON); `[lm] parse_retries` repair loop in
+  `predict`; stringly typed int/float/bool/list coercion in JSON parsing. Core and LM suites
+  now have 15 and 14 tests (61 tests total; later phase gates record counts at the time they
+  ran).
 
 Known limits in Phase 1:
 
+- `json_schema` strict mode applies only when every output is a required scalar or enum; a
+  provider that rejects a schema does not trigger an automatic fallback adapter. Signatures
+  with untyped `list` or `json` outputs skip native schema fields.
 - `FieldType.List` is a JSON array field; recursive typed lists are not implemented.
 - ReAct parses XML-style final answers; the tool protocol is simple and has no rich typed tool
   arguments yet. Only the success path of a tool call is tested.

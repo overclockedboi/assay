@@ -3,7 +3,7 @@ namespace assay.core
 
 /// The wire format used to turn a signature into chat messages.
 @derive(Copy, Eq, std.Json)
-pub enum AdapterKind { Xml, Chat, Json }
+pub enum AdapterKind { Xml, Chat, Json, JsonSchema }
 
 /// The type of a signature field. `Enum` carries the allowed values.
 @derive(std.Json)
@@ -80,6 +80,8 @@ pub struct LmRequest {
     pub temperature: f64
     pub max_tokens: u64
     pub seed: Option<u64>
+    pub response_schema: Option<str> = Option.None
+    pub response_strict: bool = false
 }
 
 /// A provider-neutral completion response.
@@ -221,6 +223,7 @@ pub struct LmConfig {
     pub tpm_limit: u64
     pub cache_db: str
     pub api_key_env: str
+    pub parse_retries: u64 = 1
 }
 
 /// A parsed `assay.toml` program specification.
@@ -268,6 +271,7 @@ pub fn adapter_name(k: AdapterKind) -> str {
         .Xml => "xml",
         .Chat => "chat",
         .Json => "json",
+        .JsonSchema => "json_schema",
     }
 }
 
@@ -276,6 +280,10 @@ pub fn adapter_from_name(name: str) -> AdapterKind {
         .Chat
     } else if std.text.eq_ignore_ascii_case(name, "json") {
         .Json
+    } else if std.text.eq_ignore_ascii_case(name, "json_schema")
+        || std.text.eq_ignore_ascii_case(name, "json-schema")
+        || std.text.eq_ignore_ascii_case(name, "jsonschema") {
+        .JsonSchema
     } else {
         .Xml
     }

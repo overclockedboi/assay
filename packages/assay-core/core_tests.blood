@@ -44,6 +44,13 @@ fn map_str(m: Map<str, std.json.Value>, key: str) -> str {
     }
 }
 
+fn map_value(m: Map<str, std.json.Value>, key: str) -> std.json.Value {
+    match m.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
 fn obj_get(v: std.json.Value, key: str) -> std.json.Value {
     match v.get_view(key) {
         .Some(x) => x.to_owned(),
@@ -290,4 +297,248 @@ test "react loop calls a tool and parses the final answer" {
         assert result.steps[0].trace.tool_calls[0] == "tool:lookup"
         assert result.usage.prompt_tokens == 40
     }
+}
+
+fn typed_sig() -> Signature {
+    let outs = Vec.new<FieldSpec>()
+    outs.push(FieldSpec { name: "count", field_type: .Int, desc: "How many", required: true, default_value: Option.None })
+    outs.push(FieldSpec { name: "ratio", field_type: .Float, desc: "", required: true, default_value: Option.None })
+    outs.push(FieldSpec { name: "ok", field_type: .Bool, desc: "", required: true, default_value: Option.None })
+    outs.push(FieldSpec { name: "tags", field_type: .List, desc: "", required: true, default_value: Option.None })
+    outs.push(FieldSpec { name: "dept", field_type: .Enum { values: ["billing", "technical"] }, desc: "Team", required: true, default_value: Option.None })
+    Signature { name: "typed", instruction: "Extract fields.", inputs: [f_str("text")], outputs: outs }
+}
+
+test "json schema adapter builds schema and coerces stringly typed values" {
+    let sig = typed_sig()
+    let schema = signature_schema(sig.clone())
+    assert obj_get(schema.clone(), "type").as_str() == .Some("object")
+    assert obj_get(schema.clone(), "additionalProperties").as_bool() == .Some(false)
+    let props = obj_get(schema.clone(), "properties")
+    assert obj_get(obj_get(props.clone(), "count"), "type").as_str() == .Some("integer")
+    assert obj_get(obj_get(props.clone(), "count"), "description").as_str() == .Some("How many")
+    assert obj_get(obj_get(props.clone(), "dept"), "description").as_str() == .Some("Team")
+    assert obj_get(obj_get(props.clone(), "dept"), "enum").len() == 2
+    assert obj_get(schema.clone(), "required").len() == 5
+    assert !signature_schema_strict(sig.clone())
+    assert signature_schema_strict(classify_sig())
+    assert signature_schema_native(classify_sig())
+    assert !signature_schema_native(sig.clone())
+    let parsed_schema = std.json.Value.parse(signature_schema_text(sig.clone()))?
+    assert obj_get(parsed_schema, "type").as_str() == .Some("object")
+    assert adapter_name(.JsonSchema) == "json_schema"
+    assert adapter_from_name("json_schema") is .JsonSchema
+    let typ_inputs = Map.new<str, std.json.Value>()
+    typ_inputs.insert("text", std.json.Value.Str { value: "x" })
+    let msgs = format_messages(sig.clone(), "Extract fields.", Vec.new<Demo>(), typ_inputs, .JsonSchema)?
+    assert msgs.len() == 2
+    assert msgs[1].content.contains("\"count\"")
+    let parsed = parse_response(
+        sig.clone(),
+        "{\"count\":\"3\",\"ratio\":\"0.5\",\"ok\":\"yes\",\"tags\":\"[1,2]\",\"dept\":\"Billing\"}",
+        .JsonSchema,
+    )?
+    assert map_value(parsed.clone(), "count").as_i64() == .Some(3)
+    assert map_value(parsed.clone(), "ratio").as_f64() == .Some(0.5)
+    assert map_value(parsed.clone(), "ok").as_bool() == .Some(true)
+    assert map_value(parsed.clone(), "tags").is_array()
+    assert map_value(parsed.clone(), "tags").len() == 2
+    assert map_str(parsed, "dept") == "billing"
+    let bool_num = parse_field_value(
+        FieldSpec { name: "ok", field_type: .Bool, desc: "", required: true, default_value: Option.None },
+        std.json.Value.from_u64(1),
+    )?
+    assert bool_num.as_bool() == .Some(true)
+    let bad: u64 = try {
+        let _ = parse_field_value(
+            FieldSpec { name: "n", field_type: .Int, desc: "", required: true, default_value: Option.None },
+            std.json.Value.Str { value: "abc" },
+        )?
+        0
+    } catch { ParseError { .. } => 1 }
+    assert bad == 1
+    let bad_float: u64 = try {
+        let _ = parse_field_value(
+            FieldSpec { name: "x", field_type: .Float, desc: "", required: true, default_value: Option.None },
+            std.json.Value.Str { value: "NaN" },
+        )?
+        0
+    } catch { ParseError { .. } => 1 }
+    assert bad_float == 1
+}
+
+@derive(Copy)
+struct RetryState {
+    calls: u64
+}
+
+layer LmClient.RetryMock(move state: std.sync.Shared<std.sync.Mutex<RetryState>>): LmClient {
+    fn complete(req: LmRequest) -> LmResponse fails { LmError } {
+        let all = ""
+        for m in req.messages.clone() {
+            all = "$all\n[${m.role}] ${m.content}"
+        }
+        let n = std.sync.Shared.with_mutex(state, |mut st: RetryState| -> u64 {
+            st.calls += 1
+            st.calls
+        })
+        let text = if n == 1 {
+            "<department>refunds</department>"
+        } else if all.contains("could not be parsed") {
+            "<department>billing</department>\n<urgency>high</urgency>"
+        } else {
+            "<department>technical</department>\n<urgency>low</urgency>"
+        }
+        LmResponse {
+            text: text,
+            usage: Usage { prompt_tokens: 12, completion_tokens: 6, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+}
+
+test "predict retries on parse errors with repair feedback" {
+    let sig = classify_sig()
+    let cfg = LmConfig {
+        provider: "openai",
+        model: "test-model",
+        base_url: "",
+        temperature: 0.0,
+        max_concurrency: 1,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        cache_db: "",
+        api_key_env: "",
+    }
+    let state = std.sync.Shared.new_mutex(RetryState { calls: 0 })
+    let observer = std.sync.Shared.share(state)
+    let outcome = provide { LmClient.RetryMock(move observer) } {
+        let out: Result<Prediction, LmError> = try predict(sig.clone(), "Classify the ticket.", Vec.new<Demo>(), ticket_inputs("refund please"), .Xml, cfg, "classify")
+        out
+    }
+    let calls = std.sync.Shared.with_mutex(state, |mut st: RetryState| -> u64 { st.calls })
+    std.sync.Shared.release_mutex(move state)
+    let pred = outcome?
+    assert calls == 2
+    assert pred.parse_ok
+    assert map_str(pred.outputs.clone(), "department") == "billing"
+    assert map_str(pred.outputs.clone(), "urgency") == "high"
+    assert pred.usage.prompt_tokens == 24
+    assert pred.trace.rendered_messages.len() == 4
+    assert pred.trace.rendered_messages[2].role == "assistant"
+    assert pred.trace.rendered_messages[3].content.contains("could not be parsed")
+    assert pred.trace.rendered_messages[3].content.contains("urgency")
+}
+
+@derive(Copy)
+struct JsonProbeState {
+    calls: u64,
+    had_schema: bool,
+    strict: bool
+}
+
+layer LmClient.JsonProbeMock(move state: std.sync.Shared<std.sync.Mutex<JsonProbeState>>): LmClient {
+    fn complete(req: LmRequest) -> LmResponse fails { LmError } {
+        std.sync.Shared.with_mutex(state, |mut st: JsonProbeState| -> u64 {
+            st.calls += 1
+            st.had_schema = match req.response_schema.clone() {
+                .Some(s) => s.contains("\"department\"") && s.contains("\"additionalProperties\":false"),
+                .None => false,
+            }
+            st.strict = req.response_strict
+            st.calls
+        })
+        LmResponse {
+            text: "{\"department\":\"billing\",\"urgency\":\"high\"}",
+            usage: Usage { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+}
+
+layer LmClient.AlwaysBadMock(move state: std.sync.Shared<std.sync.Mutex<RetryState>>): LmClient {
+    fn complete(req: LmRequest) -> LmResponse fails { LmError } {
+        let _ = req
+        std.sync.Shared.with_mutex(state, |mut st: RetryState| -> u64 {
+            st.calls += 1
+            st.calls
+        })
+        LmResponse {
+            text: "<department>billing</department>",
+            usage: Usage { prompt_tokens: 12, completion_tokens: 6, cached_tokens: 0, latency_ms: 0.0, cost_usd: 0.0 },
+        }
+    }
+}
+
+test "predict sends native schema for json_schema adapter" {
+    let sig = classify_sig()
+    let cfg = LmConfig {
+        provider: "openai",
+        model: "test-model",
+        base_url: "",
+        temperature: 0.0,
+        max_concurrency: 1,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        cache_db: "",
+        api_key_env: "",
+    }
+    let state = std.sync.Shared.new_mutex(JsonProbeState { calls: 0, had_schema: false, strict: false })
+    let observer = std.sync.Shared.share(state)
+    let outcome = provide { LmClient.JsonProbeMock(move observer) } {
+        let out: Result<Prediction, LmError> = try predict(sig.clone(), "Classify the ticket.", Vec.new<Demo>(), ticket_inputs("x"), .JsonSchema, cfg, "classify")
+        out
+    }
+    let calls = std.sync.Shared.with_mutex(state, |mut st: JsonProbeState| -> u64 {
+        assert st.had_schema
+        assert st.strict
+        st.calls
+    })
+    std.sync.Shared.release_mutex(move state)
+    let pred = outcome?
+    assert calls == 1
+    assert pred.parse_ok
+    assert map_str(pred.clone().outputs, "department") == "billing"
+    assert map_str(pred.clone().outputs, "urgency") == "high"
+    assert pred.trace.rendered_messages.len() == 2
+}
+
+test "predict stops after parse_retries and keeps last error" {
+    let sig = classify_sig()
+    let cfg = LmConfig {
+        provider: "openai",
+        model: "test-model",
+        base_url: "",
+        temperature: 0.0,
+        max_concurrency: 1,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        cache_db: "",
+        api_key_env: "",
+        parse_retries: 2,
+    }
+    let state = std.sync.Shared.new_mutex(RetryState { calls: 0 })
+    let observer = std.sync.Shared.share(state)
+    let outcome = provide { LmClient.AlwaysBadMock(move observer) } {
+        let out: Result<Prediction, LmError> = try predict(sig.clone(), "Classify the ticket.", Vec.new<Demo>(), ticket_inputs("x"), .Xml, cfg, "classify")
+        out
+    }
+    let calls = std.sync.Shared.with_mutex(state, |mut st: RetryState| -> u64 { st.calls })
+    std.sync.Shared.release_mutex(move state)
+    let pred = outcome?
+    assert calls == 3
+    assert !pred.parse_ok
+    assert pred.parse_error.contains("urgency")
+    assert pred.usage.prompt_tokens == 36
+    assert pred.trace.rendered_messages.len() == 6
+}
+
+test "spec parses json_schema adapter and parse_retries" {
+    let text = "[program]\nname = \"p\"\nadapter = \"json_schema\"\n\n[lm]\nprovider = \"openai\"\nmodel = \"m\"\nparse_retries = 2\n\n[[modules]]\nid = \"m\"\nkind = \"predict\"\ninstruction = \"x\"\ninputs = [ { name = \"q\", type = \"string\" } ]\noutputs = [ { name = \"a\", type = \"string\" } ]\n"
+    let spec = parse_program_toml(text)?
+    assert spec.adapter is .JsonSchema
+    assert spec.lm.parse_retries == 2
+    assert adapter_name(spec.adapter) == "json_schema"
+    let defaults = parse_program_toml("[program]\nname = \"p\"\n[[modules]]\nid = \"m\"\ninstruction = \"x\"\noutputs = [ { name = \"a\", type = \"string\" } ]\n")?
+    assert defaults.lm.parse_retries == 1
+    let clamped = parse_program_toml("[program]\nname = \"p\"\n\n[lm]\nparse_retries = 50\n\n[[modules]]\nid = \"m\"\ninstruction = \"x\"\noutputs = [ { name = \"a\", type = \"string\" } ]\n")?
+    assert clamped.lm.parse_retries == 8
 }

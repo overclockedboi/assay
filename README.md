@@ -48,6 +48,19 @@ GEPA, MIPROv2, SIMBA, and BootstrapFewShot, and exchange compiled prompt state w
     response contains a JSON object.
   - `ChatAdapter` with `[[ ## field ## ]]` markers and `[[ ## completed ## ]]`.
   - `JSONAdapter` with strict JSON object output, fenced-JSON extraction, and type/enum checks.
+  - `JsonSchemaAdapter` (`adapter = "json_schema"`): JSON output plus a JSON Schema built from
+    the signature outputs (types, enums, descriptions, required fields,
+    `additionalProperties: false`). Requests carry provider-native structured-output fields:
+    OpenAI-compatible `response_format` (`json_schema`, with `strict` when every output is a
+    required scalar or enum), Anthropic `output_config.format`, and Gemini
+    `generationConfig.responseJsonSchema`. Native schema fields are sent only when every
+    output is a scalar or enum; `list` and `json` outputs stay prompt-based JSON because they
+    are untyped.
+- **Validation repair**: `predict` retries up to `[lm] parse_retries` times (default 1, max 8)
+  after a parse error. Each retry appends the failed reply and a user message with the parse
+  error and requested output fields; usage adds up all attempts. JSON parsing also coerces
+  stringly typed values from weaker or local models (`"42"` for an int, `"0.5"` for a float,
+  `"yes"`/`"1"` for a bool, or a JSON array string for a list).
 - **Modules and pipelines**: `Predict`, `ChainOfThought` (injects a `reasoning` output), and a
   basic `ReAct` loop with a step budget and a pluggable `ToolRunner`. `Pipeline` runs modules in
   order and binds inputs to upstream outputs such as `classify.department`. Tests cover the
@@ -83,8 +96,10 @@ GEPA, MIPROv2, SIMBA, and BootstrapFewShot, and exchange compiled prompt state w
 ### `packages/assay-lm` (namespace `assay.lm`)
 
 - **Provider codecs** for OpenAI-compatible, Anthropic, and Gemini APIs: endpoint URLs, auth
-  headers, request body encoding, response parsing (text and token usage), and error message
-  extraction. API keys are sent in headers, never in URLs.
+  headers, request body encoding (including `response_format` JSON Schema for OpenAI-compatible
+  APIs, `output_config.format` for Anthropic, and `responseJsonSchema` for Gemini), response
+  parsing (text and token usage), and error message extraction. API keys are sent in headers,
+  never in URLs.
 - **Live layer** `LmClient.Live(config: LiveLmConfig)`: sends requests through `pkg/http`'s
   `http.Client`, caches responses by content key, retries 429 and 5xx responses and retryable
   transport errors (each attempt consumes rate-limit tokens), honors numeric `Retry-After`
@@ -99,7 +114,8 @@ GEPA, MIPROv2, SIMBA, and BootstrapFewShot, and exchange compiled prompt state w
 - **SQLite store** through `pkg/bsqlite` in WAL mode: `cache_entries` for LM responses, and
   `runs`, `trials`, and `pareto_entries` tables with save/load helpers for `--resume`.
   Replacing a run's Pareto entries is transactional.
-- Twelve offline tests cover all three provider codecs, cache keys, backoff, pricing, the token
+- Fourteen offline tests cover all three provider codecs, structured-output request bodies,
+  structured schema forwarding in the live layer, cache keys, backoff, pricing, the token
   bucket, SQLite cache and run-store round-trips, the live layer through `http.Client.Stub`
   (including cache reuse, auth errors, rate-limit retries, and config sampling defaults), and
   environment key lookup.
@@ -328,8 +344,8 @@ DBs) resolve from the current working directory, so run project commands from in
 project directory and use `../assay` for the binary outside it.
 
 Expected result: `blood check` is clean, `blood lint` exits 0 (only advice-level findings such
-as `needless_clone` remain), and all 54 tests pass: 10 in `assay.core`, 8 in `assay.metrics`,
-12 in `assay.lm`, 14 in `assay.opt`, and 10 in `assay.cli`. No network, API keys, or external
+as `needless_clone` remain), and all 61 tests pass: 15 in `assay.core`, 8 in `assay.metrics`,
+14 in `assay.lm`, 14 in `assay.opt`, and 10 in `assay.cli`. No network, API keys, or external
 processes beyond the offline shell commands in the exec metric test are needed for the
 checks; `run`, `eval`, and `optimize` need a provider API key and a reachable HTTPS endpoint
 unless you use test layers or a stub.
@@ -425,12 +441,12 @@ assay/
 │   ├── assay-core/
 │   │   ├── package.blood    # name: assay.core, caps: [], deps: toml, csv
 │   │   ├── types.blood      # Data model and effects
-│   │   ├── adapters.blood   # XML, Chat, and JSON adapters
+│   │   ├── adapters.blood   # XML, Chat, JSON, and JSON Schema adapters
 │   │   ├── run.blood        # Predict, ChainOfThought, ReAct, pipelines
 │   │   ├── spec.blood       # assay.toml loader
 │   │   ├── dataset.blood    # JSONL/CSV loaders and split
 │   │   ├── codec.blood      # CompiledProgram JSON and DSPy 3.5 state codec
-│   │   └── core_tests.blood # 10 deterministic tests
+│   │   └── core_tests.blood # 15 deterministic tests
 │   ├── assay-metrics/
 │   │   ├── package.blood    # name: assay.metrics, caps: [.Process]
 │   │   ├── metrics.blood    # Pure metrics, LLM judge, exec metric
@@ -441,7 +457,7 @@ assay/
 │   │   ├── control.blood    # Rate limiter, backoff, pricing, cache keys
 │   │   ├── store.blood      # SQLite cache and run store
 │   │   ├── live.blood       # LmClient.Live HTTP layer
-│   │   └── lm_tests.blood   # 12 offline tests
+│   │   └── lm_tests.blood   # 14 offline tests
 │   ├── assay-opt/
 │   │   ├── package.blood    # name: assay.opt, deps: core, metrics, lm
 │   │   ├── types.blood      # Scorer, configs, result types
@@ -539,7 +555,9 @@ provide { http.Client.Host, assay.lm.LmClient.Live(cfg) } {
 ```
 
 `LiveLmConfig` supports `provider`, `model`, `base_url`, `api_key`, `temperature`, `max_tokens`,
-`rpm_limit`, `tpm_limit`, `backoff`, `cache_db`, `pricing`, and `timeout_ms`. If a request leaves
+`rpm_limit`, `tpm_limit`, `backoff`, `cache_db`, `pricing`, and `timeout_ms`. Request fields
+`response_schema` and `response_strict` carry structured-output settings; the live layer
+forwards them and includes them in cache keys. If a request leaves
 `temperature` at `0.0` or `max_tokens` at `0`, the config values are used. In tests, replace
 `http.Client.Host`, the clock, and the filesystem with `http.Client.Stub`, `std.sys.Clock.Fixed`,
 and `std.sys.MemFs`, as `packages/assay-lm/lm_tests.blood` does. The layer needs `http.Client`,

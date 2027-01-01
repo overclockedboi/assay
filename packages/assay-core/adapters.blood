@@ -1,4 +1,4 @@
-/// DSPy 3.5-style adapters: XML (default), Chat markers, and JSON.
+/// Adapters: XML (default), Chat markers, JSON, and JSON Schema (native structured outputs).
 namespace assay.core
 
 /// Human-readable type name for prompts.
@@ -14,32 +14,99 @@ pub fn field_type_text(f: FieldSpec) -> str {
     }
 }
 
-/// Compact JSON schema hint for one field (used by JSONAdapter).
+/// JSON Schema for one field (used by the JSON Schema adapter and structured outputs).
 pub fn field_schema(f: FieldSpec) -> std.json.Value {
-    let kind = match f.field_type.clone() {
-        .String => "string",
-        .Int => "integer",
-        .Float => "number",
-        .Bool => "boolean",
+    let o = std.json.object()
+    match f.field_type.clone() {
+        .String => { o.push("type", std.json.Value.Str { value: "string" }) },
+        .Int => { o.push("type", std.json.Value.Str { value: "integer" }) },
+        .Float => { o.push("type", std.json.Value.Str { value: "number" }) },
+        .Bool => { o.push("type", std.json.Value.Str { value: "boolean" }) },
         .Enum { values } => {
+            o.push("type", std.json.Value.Str { value: "string" })
             let arr = std.buf.new<std.json.Value>()
             for v in values {
                 std.buf.push(mut arr, std.json.Value.Str { value: v.clone() })
             }
-            let o = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
-            o.push("type", std.json.Value.Str { value: "string" })
             o.push("enum", std.json.Value.List { items: arr })
-            return o.finish()
         },
-        .List => "array",
-        .Json => "object",
+        .List => { o.push("type", std.json.Value.Str { value: "array" }) },
+        .Json => { o.push("type", std.json.Value.Str { value: "object" }) },
     }
-    let o = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
-    o.push("type", std.json.Value.Str { value: kind })
     if !f.desc.is_empty() {
         o.push("description", std.json.Value.Str { value: f.desc.clone() })
     }
     o.finish()
+}
+
+/// JSON Schema object for a signature's outputs (used by the `json_schema` adapter).
+pub fn signature_schema(sig: Signature) -> std.json.Value {
+    let props = std.json.object()
+    let required = std.buf.new<std.json.Value>()
+    for f in sig.outputs.clone() {
+        props.push(f.name.clone(), field_schema(f.clone()))
+        if f.required {
+            std.buf.push(mut required, std.json.Value.Str { value: f.name.clone() })
+        }
+    }
+    let o = std.json.object()
+    o.push("type", std.json.Value.Str { value: "object" })
+    o.push("properties", props.finish())
+    o.push("required", std.json.Value.List { items: required })
+    o.push("additionalProperties", std.json.Value.Bool { value: false })
+    o.finish()
+}
+
+/// Serialized JSON Schema for a signature's outputs.
+pub fn signature_schema_text(sig: Signature) -> str {
+    signature_schema(sig).encode()
+}
+
+/// True when every output has a portable JSON Schema type (scalar or enum).
+/// `list` and `json` outputs are untyped, so native provider schemas are omitted
+/// for signatures that contain them.
+pub fn signature_schema_native(sig: Signature) -> bool {
+    for f in sig.outputs.clone() {
+        match f.field_type.clone() {
+            .String | .Int | .Float | .Bool | .Enum { .. } => {},
+            .List | .Json => return false,
+        }
+    }
+    true
+}
+
+/// True when the signature schema fits provider strict-mode rules: all outputs
+/// are required scalars or enums, with no untyped lists or JSON blobs.
+pub fn signature_schema_strict(sig: Signature) -> bool {
+    for f in sig.outputs.clone() {
+        if !f.required {
+            return false
+        }
+        match f.field_type.clone() {
+            .String | .Int | .Float | .Bool | .Enum { .. } => {},
+            .List | .Json => return false,
+        }
+    }
+    true
+}
+
+/// Ask the model to repair a response that failed adapter parsing.
+pub fn repair_instruction(sig: Signature, kind: AdapterKind, error: str) -> str {
+    let fields = describe_fields(sig.outputs.clone())
+    let names = json_field_names(sig.outputs.clone())
+    let format = match kind {
+        .Xml => {
+            let tags = ""
+            for f in sig.outputs.clone() {
+                let tag = "<${f.name}>...</${f.name}>"
+                if tags.is_empty() { tags = tag } else { tags = "$tags $tag" }
+            }
+            "Reply with only these XML tags: $tags"
+        },
+        .Chat => "Reply with only the requested field markers and end with [[ ## completed ## ]].",
+        .Json | .JsonSchema => "Reply with only one JSON object with keys: $names. Use the correct JSON types. No markdown fences or extra text.",
+    }
+    "Your previous response could not be parsed: $error\n\nRequested output fields:\n$fields\n\n$format"
 }
 
 /// Remove surrounding markdown code fences and extra whitespace.
@@ -198,7 +265,7 @@ fn render_user(sig: Signature, inputs: Map<str, std.json.Value>, kind: AdapterKi
             }
             "$body\n\nRespond with the output fields $outs and end with [[ ## completed ## ]]."
         },
-        .Json => {
+        .Json | .JsonSchema => {
             let body = json_fields(sig.inputs.clone(), values)
             "Input:\n$body\n\nReturn a JSON object with keys: ${json_field_names(sig.outputs.clone())}."
         },
@@ -209,7 +276,7 @@ fn render_assistant(sig: Signature, outputs: Map<str, std.json.Value>, kind: Ada
     match kind {
         .Xml => xml_fields(sig.outputs.clone(), outputs),
         .Chat => "${chat_fields(sig.outputs.clone(), outputs)}\n\n[[ ## completed ## ]]",
-        .Json => json_fields(sig.outputs.clone(), outputs),
+        .Json | .JsonSchema => json_fields(sig.outputs.clone(), outputs),
     }
 }
 
@@ -225,7 +292,7 @@ pub fn format_messages(
     let sys = match kind {
         .Xml => xml_system(sig.clone(), instruction),
         .Chat => chat_system(sig.clone(), instruction),
-        .Json => json_system(sig.clone(), instruction),
+        .Json | .JsonSchema => json_system(sig.clone(), instruction),
     }
     msgs.push(Message { role: "system", content: sys })
     for d in demos {
@@ -348,15 +415,61 @@ pub fn parse_field_value(f: FieldSpec, v: std.json.Value) -> Result<std.json.Val
         },
         .Int => match v.as_i64() {
             .Some(_) => .Ok(v.clone()),
-            .None => .Err(ParseError { message: "field '${f.name}' expects an integer" }),
+            .None => match v.as_str() {
+                .Some(s) => {
+                    let t = s.trim().clone()
+                    let n = try { std.num.parse_i64(t.clone())? } catch {
+                        std.Malformed { .. } => return .Err(ParseError { message: "field '${f.name}' expects an integer, got '$t'" }),
+                        std.Overflow { .. } => return .Err(ParseError { message: "field '${f.name}' integer is out of range" }),
+                    }
+                    .Ok(std.json.Value.from_i64(n))
+                },
+                .None => .Err(ParseError { message: "field '${f.name}' expects an integer" }),
+            },
         },
         .Float => match v.as_f64() {
             .Some(_) => .Ok(v.clone()),
-            .None => .Err(ParseError { message: "field '${f.name}' expects a number" }),
+            .None => match v.as_str() {
+                .Some(s) => {
+                    let t = s.trim().clone()
+                    let parsed = try { std.json.Value.parse(t.clone())? } catch {
+                        std.json.Bad { .. } => return .Err(ParseError { message: "field '${f.name}' expects a number, got '$t'" }),
+                    }
+                    match parsed {
+                        .Number { .. } => .Ok(parsed),
+                        _ => .Err(ParseError { message: "field '${f.name}' expects a number, got '$t'" }),
+                    }
+                },
+                .None => .Err(ParseError { message: "field '${f.name}' expects a number" }),
+            },
         },
         .Bool => match v.as_bool() {
             .Some(_) => .Ok(v.clone()),
-            .None => .Err(ParseError { message: "field '${f.name}' expects true or false" }),
+            .None => {
+                let text_opt = v.as_str()
+                let num_opt = v.as_u64()
+                let parsed: Option<bool> = match text_opt {
+                    .Some(s) => {
+                        let t = std.text.ascii_lower_str(s.trim())
+                        if t == "true" || t == "yes" || t == "1" {
+                            .Some(true)
+                        } else if t == "false" || t == "no" || t == "0" {
+                            .Some(false)
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => match num_opt {
+                        .Some(1) => .Some(true),
+                        .Some(0) => .Some(false),
+                        _ => .None,
+                    },
+                }
+                match parsed {
+                    .Some(b) => .Ok(std.json.Value.Bool { value: b }),
+                    .None => .Err(ParseError { message: "field '${f.name}' expects true or false" }),
+                }
+            },
         },
         .Enum { values } => match v.as_str() {
             .Some(s) => {
@@ -377,7 +490,19 @@ pub fn parse_field_value(f: FieldSpec, v: std.json.Value) -> Result<std.json.Val
         .List => if v.is_array() {
             .Ok(v.clone())
         } else {
-            .Err(ParseError { message: "field '${f.name}' expects a JSON array" })
+            match v.as_str() {
+                .Some(s) => {
+                    let parsed = try { std.json.Value.parse(s.trim().clone())? } catch {
+                        std.json.Bad { .. } => return .Err(ParseError { message: "field '${f.name}' expects a JSON array" }),
+                    }
+                    if parsed.is_array() {
+                        .Ok(parsed)
+                    } else {
+                        .Err(ParseError { message: "field '${f.name}' expects a JSON array" })
+                    }
+                },
+                .None => .Err(ParseError { message: "field '${f.name}' expects a JSON array" }),
+            }
         },
         .Json => .Ok(v.clone()),
     }
@@ -396,13 +521,18 @@ pub fn parse_field_text(f: FieldSpec, raw: str) -> Result<std.json.Value, ParseE
             .Ok(std.json.Value.Number { value: std.json.Number { text: "$n" } })
         },
         .Float => {
-            let _ = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .Err(ParseError { message: "field '${f.name}' expects a number, got '$t'" }) }
-            .Ok(std.json.Value.Number { value: std.json.Number { text: t.clone() } })
+            let parsed = try { std.json.Value.parse(t.clone())? } catch {
+                std.json.Bad { .. } => return .Err(ParseError { message: "field '${f.name}' expects a number, got '$t'" }),
+            }
+            match parsed {
+                .Number { .. } => .Ok(parsed),
+                _ => .Err(ParseError { message: "field '${f.name}' expects a number, got '$t'" }),
+            }
         },
         .Bool => {
-            if std.text.eq_ignore_ascii_case(t, "true") {
+            if std.text.eq_ignore_ascii_case(t, "true") || std.text.eq_ignore_ascii_case(t, "yes") || t == "1" {
                 .Ok(std.json.Value.Bool { value: true })
-            } else if std.text.eq_ignore_ascii_case(t, "false") {
+            } else if std.text.eq_ignore_ascii_case(t, "false") || std.text.eq_ignore_ascii_case(t, "no") || t == "0" {
                 .Ok(std.json.Value.Bool { value: false })
             } else {
                 .Err(ParseError { message: "field '${f.name}' expects true or false, got '$t'" })
@@ -469,6 +599,6 @@ pub fn parse_response(sig: Signature, text: str, kind: AdapterKind) -> Result<Ma
                 .Err(e)
             },
         },
-        .Json => parse_json_fields(sig, clean),
+        .Json | .JsonSchema => parse_json_fields(sig, clean),
     }
 }

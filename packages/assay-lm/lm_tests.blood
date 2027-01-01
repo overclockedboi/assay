@@ -14,6 +14,20 @@ fn test_request() -> assay.core.LmRequest {
     }
 }
 
+fn schema_request() -> assay.core.LmRequest {
+    let req = test_request()
+    assay.core.LmRequest {
+        provider: req.provider.clone(),
+        model: req.model.clone(),
+        messages: req.messages.clone(),
+        temperature: req.temperature,
+        max_tokens: req.max_tokens,
+        seed: req.seed,
+        response_schema: .Some("{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}},\"required\":[\"answer\"],\"additionalProperties\":false}"),
+        response_strict: true,
+    }
+}
+
 fn test_jget(v: std.json.Value, key: str) -> std.json.Value {
     match v.get_view(key) {
         .Some(x) => x.to_owned(),
@@ -540,5 +554,91 @@ test "live layer uses config sampling defaults when request leaves them zero" {
             },
             _ => assert false,
         }
+    }
+}
+
+test "structured output schemas encode for all providers" {
+    let req = schema_request()
+    let oa = std.json.Value.parse(encode_request_body("openai", req.clone())?)?
+    let rf = test_jget(oa, "response_format")
+    assert test_jstr(rf.clone(), "type") == "json_schema"
+    let js = test_jget(rf, "json_schema")
+    assert test_jstr(js.clone(), "name") == "assay_response"
+    assert test_jget(js.clone(), "strict").as_bool() == .Some(true)
+    assert test_jstr(test_jget(js, "schema"), "type") == "object"
+
+    let an = std.json.Value.parse(encode_request_body("anthropic", req.clone())?)?
+    let fmt = test_jget(test_jget(an, "output_config"), "format")
+    assert test_jstr(fmt.clone(), "type") == "json_schema"
+    assert test_jstr(test_jget(fmt, "schema"), "type") == "object"
+
+    let gm = std.json.Value.parse(encode_request_body("gemini", req.clone())?)?
+    let gen = test_jget(gm, "generationConfig")
+    assert test_jstr(gen.clone(), "responseMimeType") == "application/json"
+    assert test_jstr(test_jget(gen.clone(), "responseJsonSchema"), "type") == "object"
+    match gen.get_view("responseSchema") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+
+    let loose = schema_request()
+    loose.response_strict = false
+    let oa2 = std.json.Value.parse(encode_request_body("openai", loose.clone())?)?
+    assert test_jget(test_jget(test_jget(oa2, "response_format"), "json_schema"), "strict").as_bool() == .Some(false)
+
+    let k_plain = cache_key("openai", "https://x.test/v1", test_request())
+    let k_schema = cache_key("openai", "https://x.test/v1", req.clone())
+    assert k_plain != k_schema
+    let loose2 = schema_request()
+    loose2.response_strict = false
+    assert cache_key("openai", "https://x.test/v1", loose2) != k_schema
+
+    let bad_req = assay.core.LmRequest {
+        provider: "openai",
+        model: "m",
+        messages: test_request().messages.clone(),
+        temperature: 0.0,
+        max_tokens: 0,
+        seed: .None,
+        response_schema: .Some("not json"),
+        response_strict: false,
+    }
+    let bad_tag: u64 = try { let _ = encode_request_body("openai", bad_req)?; 0 } catch { err => lm_error_tag(err) }
+    assert bad_tag == 4
+}
+
+test "live layer forwards structured output schema" {
+    let cfg = LiveLmConfig {
+        provider: "openai",
+        model: "gpt-test",
+        base_url: "https://api.openai.test/v1",
+        api_key: "sk-test",
+        temperature: 0.0,
+        max_tokens: 64,
+        rpm_limit: 0,
+        tpm_limit: 0,
+        backoff: BackoffConfig { max_retries: 0, base_ms: 1, max_ms: 1, jitter_ms: 0, jitter_seed: 0 },
+        cache_db: "",
+        pricing: [],
+        timeout_ms: 5_000,
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), LmClient.Live(cfg) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"{\"answer\":\"ok\"}"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#)
+        let resp = assay.core.LmClient.complete(schema_request())?
+        assert resp.text.contains("answer")
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1
+        let first = recorded[0].clone()
+        match first.body.clone() {
+            .Json { data } => {
+                let parsed = std.json.Value.parse(data)?
+                assert test_jstr(test_jget(parsed, "response_format"), "type") == "json_schema"
+            },
+            _ => assert false,
+        }
+        let bad_req = schema_request()
+        bad_req.response_schema = .Some("not json")
+        let bad_tag: u64 = try { let _ = assay.core.LmClient.complete(bad_req)?; 0 } catch { err => lm_error_tag(err) }
+        assert bad_tag == 4
     }
 }

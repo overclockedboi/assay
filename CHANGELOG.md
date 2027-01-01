@@ -5,11 +5,29 @@ may change without notice.
 
 ## [Unreleased]
 
+### Added
+
+- `json_schema` adapter (`AdapterKind.JsonSchema`, `adapter = "json_schema"`): builds a JSON
+  Schema from signature outputs and sends provider-native structured-output fields for
+  OpenAI-compatible (`response_format` with `json_schema`), Anthropic (`output_config.format`),
+  and Gemini (`generationConfig.responseJsonSchema`) requests. OpenAI-compatible requests use
+  `strict` when every output is a required scalar or enum. Native schema fields are sent only
+  when every output is a scalar or enum; `list` and `json` outputs stay prompt-based JSON.
+  Cache keys include the schema and strict flag.
+- Parse-repair retries in `predict`: `[lm] parse_retries` (default 1, max 8) appends the failed
+  reply and a repair message with the parse error and requested output fields, then resends;
+  usage sums all attempts and traces keep the repair turns.
+- JSON parsing coercion accepts stringly typed ints, floats, bools (`true`/`false`/`yes`/`no`/
+  `1`/`0`), and lists; XML and Chat bool fields accept `yes`/`no`/`1`/`0`.
+- Seven new tests (61 total) cover schema generation, provider request bodies, live schema
+  forwarding and validation, cache-key sensitivity, type coercion, repair retries and
+  exhaustion, schema-bearing `predict`, and spec parsing of `json_schema` and `parse_retries`.
+
 ### Changed
 
 - Upgraded the Blood toolchain pin from `0.0.28` to `0.0.29`. `blood pkg update` moved
   `package.lock` to `refs/tags/v0.0.29`, `workspace.blood` grants are unchanged, and CI now
-  installs Blood 0.0.29. `blood check`, `blood lint`, all 54 tests, and both CLI builds pass
+  installs Blood 0.0.29. `blood check`, `blood lint`, all 61 tests, and both CLI builds pass
   on 0.0.29.
 
 ## [0.1.0] - 2027-01-01

@@ -135,6 +135,8 @@ pub layer LmClient.Live(config: LiveLmConfig): assay.core.LmClient needs { http.
             temperature: temperature,
             max_tokens: max_tokens,
             seed: req.seed,
+            response_schema: req.response_schema.clone(),
+            response_strict: req.response_strict,
         }
         let p = canonical_provider(if work.provider.trim().is_empty() { config.provider.clone() } else { work.provider.clone() })?
         let timeout = if config.timeout_ms > 0 {
@@ -143,6 +145,7 @@ pub layer LmClient.Live(config: LiveLmConfig): assay.core.LmClient needs { http.
             http.ClientTimeout.default()
         }
 
+        let body = encode_request_body(p.clone(), work.clone())?
         let key = if config.cache_db.trim().is_empty() { "" } else { cache_key(p.clone(), config.base_url.clone(), work.clone()) }
         if !config.cache_db.trim().is_empty() {
             let cached = try { cache_get(config.cache_db.clone(), key.clone())? } catch {
@@ -155,7 +158,6 @@ pub layer LmClient.Live(config: LiveLmConfig): assay.core.LmClient needs { http.
         }
 
         let url = provider_url(p.clone(), config.base_url.clone(), work.model.clone())?
-        let body = encode_request_body(p.clone(), work.clone())?
         let pairs = header_pairs(p.clone(), config.api_key.clone())?
         let est = estimate_request_tokens(work.clone())
 

@@ -224,6 +224,8 @@ struct CacheKeyInput {
     temperature: f64,
     max_tokens: u64,
     seed: Option<u64>,
+    response_schema: str,
+    response_strict: bool,
     messages: Vec<CacheKeyMessage>,
 }
 
@@ -236,6 +238,10 @@ pub fn cache_key(provider: str, base_url: str, req: assay.core.LmRequest) -> str
     for m in req.messages.clone() {
         msgs.push(CacheKeyMessage { role: m.role.clone(), content: m.content.clone() })
     }
+    let schema_text = match req.response_schema.clone() {
+        .Some(s) => s,
+        .None => "",
+    }
     let input = CacheKeyInput {
         provider: p,
         base_url: base,
@@ -243,6 +249,8 @@ pub fn cache_key(provider: str, base_url: str, req: assay.core.LmRequest) -> str
         temperature: req.temperature,
         max_tokens: req.max_tokens,
         seed: req.seed,
+        response_schema: schema_text,
+        response_strict: req.response_strict,
         messages: msgs,
     }
     sha256_hex(std.json.encode(input))
