@@ -25,7 +25,7 @@ jobs:
       - name: Install Blood 0.0.28
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Show toolchain version
