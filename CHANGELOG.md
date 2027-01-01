@@ -3,7 +3,7 @@
 All notable changes to Assay are recorded here. This project is pre-1.0; APIs and file formats
 may change without notice.
 
-## [Unreleased]
+## [0.1.0] - 2027-01-01
 
 ### Added
 
