@@ -1,6 +1,6 @@
 ---
 name: assay
-description: Use Assay, a Blood 0.0.28 CLI and library for prompt programs, dataset evaluation, prompt optimization, and DSPy 3.5 state export. Use when running or changing Assay, writing assay.toml programs, evaluating or optimizing datasets, exporting DSPy state, or contributing Blood code.
+description: Use Assay, a Blood 0.0.29 CLI and library for prompt programs, dataset evaluation, prompt optimization, and DSPy 3.5 state export. Use when running or changing Assay, writing assay.toml programs, evaluating or optimizing datasets, exporting DSPy state, or contributing Blood code.
 ---
 
 # Assay
@@ -8,12 +8,12 @@ description: Use Assay, a Blood 0.0.28 CLI and library for prompt programs, data
 Assay is an early-development, native Blood tool for declaring prompt programs in `assay.toml`,
 running them through OpenAI-compatible, Anthropic, or Gemini APIs, evaluating JSONL datasets,
 optimizing prompts/demos with five optimizers, and exporting learned state as DSPy 3.5 JSON.
-It is a Blood workspace pinned to toolchain `0.0.28`.
+It is a Blood workspace pinned to toolchain `0.0.29`.
 
 ## Ground rules for coding agents
 
-- Use Blood `0.0.28`. Read the installed Blood skill at
-  `~/.blood/toolchains/0.0.28/share/skill/` before editing `.blood` files.
+- Use Blood `0.0.29`. Read the installed Blood skill at
+  `~/.blood/toolchains/0.0.29/share/skill/` before editing `.blood` files.
 - Check package APIs with `blood pkg search <name>` and `blood map --sig '<pattern>'` instead of
   guessing.
 - Do not add stubs, `TODO`, `unimplemented`, fake results, or skipped tests.
@@ -68,7 +68,7 @@ current directory. `run` and `eval` use `compiled.json` as input when present, o
 baseline program. `optimize` starts from the baseline program and writes `--out`.
 `--max-concurrency` overrides `lm.max_concurrency`; `0` maps to `1`, and the evaluator clamps
 workers to `1-128`. The evaluator uses a scoped `fork` worker pool that claims example indices
-dynamically because Blood 0.0.28's `std.tasks.for_n_bounded` caps at 64 workers.
+dynamically because Blood 0.0.29's `std.tasks.for_n_bounded` caps at 64 workers.
 
 | Command | Purpose |
 |---|---|

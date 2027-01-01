@@ -22,10 +22,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.29
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh --version 0.0.28
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version 0.0.29
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Show toolchain version

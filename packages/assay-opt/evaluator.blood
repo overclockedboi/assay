@@ -184,7 +184,7 @@ fn evaluate_slice(
 /// scorer failures are captured as zero-score results with an error message; they do not
 /// abort the evaluation. Results keep input order.
 ///
-/// Blood 0.0.28's `std.tasks.for_n_bounded` caps workers at `PAR_MAX_RUNS` (64). To make
+/// Blood 0.0.29's `std.tasks.for_n_bounded` caps workers at `PAR_MAX_RUNS` (64). To make
 /// the 1-128 worker range real, `workers` scoped `fork` tasks claim the next example index
 /// from a shared atomic counter; a slow request therefore does not block an idle worker.
 /// Each task returns `(index, result)` pairs and the main thread restores input order.

@@ -5,7 +5,7 @@ easiest to review and merge.
 
 ## Ground rules
 
-- **Use Blood 0.0.28.** The version is pinned in `workspace.blood`. Other versions may change
+- **Use Blood 0.0.29.** The version is pinned in `workspace.blood`. Other versions may change
   syntax or standard library APIs. Read the installed Blood skill (`SKILL.md` under
   `~/.blood/toolchains/<version>/share/skill/`) before writing `.blood` code.
 - **Check signatures before writing helpers.** Run `blood pkg search <name>` and
@@ -23,7 +23,7 @@ easiest to review and merge.
 
 ## Development setup
 
-Requirements: Blood 0.0.28 and Clang 16 or newer.
+Requirements: Blood 0.0.29 and Clang 16 or newer.
 
 ```sh
 blood --version

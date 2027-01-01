@@ -3,6 +3,15 @@
 All notable changes to Assay are recorded here. This project is pre-1.0; APIs and file formats
 may change without notice.
 
+## [Unreleased]
+
+### Changed
+
+- Upgraded the Blood toolchain pin from `0.0.28` to `0.0.29`. `blood pkg update` moved
+  `package.lock` to `refs/tags/v0.0.29`, `workspace.blood` grants are unchanged, and CI now
+  installs Blood 0.0.29. `blood check`, `blood lint`, all 54 tests, and both CLI builds pass
+  on 0.0.29.
+
 ## [0.1.0] - 2027-01-01
 
 ### Added

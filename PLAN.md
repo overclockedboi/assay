@@ -1,7 +1,7 @@
 # Assay Roadmap and Plan
 
 Status: early development, 2026-12-31
-Workspace: `packages/*`, Blood toolchain pinned to `0.0.28`
+Workspace: `packages/*`, Blood toolchain pinned to `0.0.29`
 Scope: native DSPy 3.5-compatible prompt compiler and optimizer in Blood
 
 ## 1. Goal
@@ -16,7 +16,7 @@ mind:
    DSPy program, and optionally call Assay through a thin zero-dependency Python `ctypes` bridge
    and a C ABI shared library.
 
-## 2. Verified platform facts (Blood 0.0.28)
+## 2. Verified platform facts (Blood 0.0.29)
 
 Checked against the installed toolchain and skill:
 
@@ -50,7 +50,7 @@ DSPy facts (dspy 3.5.1, released 2026-12-18):
 
 ```text
 assay/
-├── workspace.blood              # members: ["packages/*", "benchmarks/widgets"], toolchain: "0.0.28", grants for http's transitive deps
+├── workspace.blood              # members: ["packages/*", "benchmarks/widgets"], toolchain: "0.0.29", grants for http's transitive deps
 ├── package.lock                 # locked bsqlite, color, csv, html, http, image, regex, schedule, svg, text.font, tls, tls.io, toml, xml
 ├── packages/
 │   ├── assay-core/              # IMPLEMENTED
@@ -172,7 +172,7 @@ advice-level findings remain).
 - **Evaluator** (`evaluator.blood`): `evaluate` and `evaluate_with_progress` use scoped
   `fork` tasks with 1-128 workers, never more than the example count; workers claim example
   indices from a shared atomic counter and results are restored to input order, which avoids
-  stragglers and bypasses Blood 0.0.28's `std.tasks.for_n_bounded` 64-worker cap. LM and scorer
+  stragglers and bypasses Blood 0.0.29's `std.tasks.for_n_bounded` 64-worker cap. LM and scorer
   failures are captured as zero-score `ExampleResult` errors; result order is preserved.
   `EvalSummary` reports mean score, pass rate, nearest-rank latency p50/p95/p99, cache hit rate
   (cached prompt tokens / prompt tokens), prompt/completion/cached tokens, USD cost, and errors.
@@ -379,6 +379,6 @@ Python smoke tests remains pending.
   with narrow capability sets.
 - Every external I/O and nondeterminism goes through a typed effect, so tests can inject
   deterministic layers.
-- Pin Blood 0.0.28. Upgrade deliberately, rerun gates, and update `package.lock`.
+- Pin Blood 0.0.29. Upgrade deliberately, rerun gates, and update `package.lock`.
 - Document supported and unsupported behavior honestly, especially DSPy interop limits and
   unaudited TLS.

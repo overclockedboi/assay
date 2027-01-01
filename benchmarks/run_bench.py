@@ -235,7 +235,7 @@ def main():
     results = {
         "date": time.strftime("%Y-%m-%d"),
         "hardware": f"{platform.machine()} / {platform.system()} {platform.release()}",
-        "blood": "0.0.28",
+        "blood": "0.0.29",
         "python": subprocess.run([args.python, "--version"], capture_output=True, text=True).stdout.strip(),
         "dspy": subprocess.run(
             [args.python, "-c", "import dspy; print(dspy.__version__)"], capture_output=True, text=True

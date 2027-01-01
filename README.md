@@ -119,7 +119,7 @@ services, and a `Scorer`.
   max_concurrency)` starts `worker_count(max_concurrency, examples.len())` scoped `fork` tasks
   (1 to 128 workers, never more than the example count). Workers claim the next example index
   from a shared atomic counter and return `(index, result)` pairs, so slow requests do not
-  block idle workers and the main thread restores input order. This bypasses Blood 0.0.28's
+  block idle workers and the main thread restores input order. This bypasses Blood 0.0.29's
   `std.tasks.for_n_bounded` 64-worker cap, so 65-128 workers are really concurrent. LM and
   scorer failures become zero-score `ExampleResult` entries with `error` text instead of
   aborting the run. `summarize` / `EvalSummary` report mean score, pass rate, nearest-rank
@@ -289,7 +289,7 @@ transaction, and the CLI defaults to HTTPS-only transport.
 
 ## Requirements
 
-- [Blood](https://github.com/anomalyco/blood) **0.0.28** (pinned in `workspace.blood`)
+- [Blood](https://github.com/anomalyco/blood) **0.0.29** (pinned in `workspace.blood`)
 - Clang 16 or newer (Blood compiles native code with it)
 - Optional for local benchmarks: Python 3 with DSPy 3.5.1 for the comparison
 - For regenerating README charts: a TrueType font (Avenir Next, DejaVu Sans, Liberation Sans,
@@ -299,7 +299,7 @@ transaction, and the CLI defaults to HTTPS-only transport.
 Verify the toolchain:
 
 ```sh
-blood --version   # blood 0.0.28 (...)
+blood --version   # blood 0.0.29 (...)
 ```
 
 ## Quick start
@@ -354,7 +354,7 @@ project pages including `anomalyco/blood-benchmarks`); at the time it had no Ass
 HTTP benchmark project is the source of the `--lto thin` guidance, and the local Blood 0.0.28
 guide documents the `for_n_bounded` 64-worker cap.
 
-The evaluator uses a scoped `fork` worker pool, not `std.tasks.for_n_bounded`: Blood 0.0.28's
+The evaluator uses a scoped `fork` worker pool, not `std.tasks.for_n_bounded`: Blood's
 `for_n_bounded` runtime caps workers at 64 (`PAR_MAX_RUNS`), so the 128-worker setting used to
 run at only 64 workers. Workers now claim the next example index from a shared atomic counter
 and return `(index, result)` pairs, so concurrency 128 is real, one slow request does not block
@@ -418,7 +418,7 @@ too (`pkg/http`); the mock server is test tooling, not part of Assay.
 
 ```text
 assay/
-├── workspace.blood          # Members (packages/*, benchmarks/widgets), toolchain 0.0.28, dependency grants
+├── workspace.blood          # Members (packages/*, benchmarks/widgets), toolchain 0.0.29, dependency grants
 ├── package.lock             # Locked first-party deps (including image, svg, text.font)
 ├── blood-lint.json          # Lint configuration
 ├── packages/
@@ -507,7 +507,7 @@ For `llm_judge`, provide an `assay.core.LmClient` layer; for `exec`, provide
 
 `evaluate` needs the task services plus a `Scorer` layer; concurrency is clamped to 1-128
 workers and never exceeds the number of examples. Workers run as scoped `fork` tasks, not
-through `std.tasks.for_n_bounded`, which caps at 64 workers in Blood 0.0.28:
+through `std.tasks.for_n_bounded`, which caps at 64 workers in Blood 0.0.29:
 
 ```blood
 let metric = assay.metrics.parse_metric_config("exact_match:field=department")?
@@ -610,10 +610,10 @@ CI does not install DSPy, so Python loads are not covered by Blood tests.
 
 ## Design notes
 
-- **Blood 0.0.28 facts used here:** JSON comes from `std.json`; TOML, CSV, regex, HTTP, and
+- **Blood 0.0.29 facts used here:** JSON comes from `std.json`; TOML, CSV, regex, HTTP, and
   SQLite come from first-party packages; the CLI uses `@derive(cli.Command)`; the evaluator
   uses scoped `std.tasks` fork workers (clamped to 1-128; `for_n_bounded` caps at 64 in
-  0.0.28) and optimizers use `std.tasks`; storage uses `pkg/bsqlite`.
+  0.0.29) and optimizers use `std.tasks`; storage uses `pkg/bsqlite`.
 - **Pure core:** `assay.core` declares `caps: []`. Execution effects are explicit `needs` clauses
   and tests provide deterministic layers.
 - **No stubs:** implemented code paths are covered by tests; untested edge cases and planned
